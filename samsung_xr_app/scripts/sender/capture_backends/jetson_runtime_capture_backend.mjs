@@ -28,6 +28,12 @@ const DEFAULT_JETSON_RUNTIME_CONFIG_PATH = path.resolve(
 const DEFAULT_JETSON_RUNTIME_PYTHON_BIN =
   process.platform === "win32" ? "python" : "python3";
 const DEFAULT_COMMAND_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
+const PREVIEW_BRIDGE_PROBE_ENABLED_ENV_VAR = "NEVEX_XR_SENDER_BRIDGE_PROBE";
+const PREVIEW_BRIDGE_PROBE_TARGET_FRAMES_ENV_VAR =
+  "NEVEX_XR_SENDER_BRIDGE_PROBE_TARGET_FRAMES";
+const PREVIEW_BRIDGE_PROBE_SUMMARY_PATH_ENV_VAR =
+  "NEVEX_XR_SENDER_BRIDGE_PROBE_SUMMARY_PATH";
+const DEFAULT_PREVIEW_BRIDGE_PROBE_TARGET_FRAMES = 600;
 
 const HANDLED_SESSION_ACTIONS = new Set([
   "start_recording",
@@ -90,6 +96,7 @@ export class JetsonRuntimeCaptureBackend {
       child: undefined,
       completionHandled: false,
     };
+    this.previewBridgeProbe = resolvePreviewBridgeProbe();
 
     this.status = this.createStatus({
       state: "idle",
@@ -334,6 +341,7 @@ export class JetsonRuntimeCaptureBackend {
     this.captureHealthState = "idle";
     this.currentRetryAttempt = 0;
     this.lastPreviewFramePair = undefined;
+    this.previewBridgeProbe?.flushSummary();
     this.updateStatus({
       state: "stopped",
       detailText: this.options.jetsonPreviewEnabled
@@ -1198,12 +1206,18 @@ export class JetsonRuntimeCaptureBackend {
     }
 
     this.previewPublisher.lastConsumedFrameId = this.previewPublisher.latestFrameId;
-    return createPreviewFramePairFromPayload(
+    const previewFramePair = createPreviewFramePairFromPayload(
       this.previewPublisher.latestFramePayload,
       {
         sharedMemoryTransport: this.previewPublisher.sharedMemoryTransport,
       },
     );
+    this.previewBridgeProbe?.recordConsumedFrame({
+      frameId: this.previewPublisher.latestFrameId,
+      consumedAtMs: this.nowFn(),
+      source: "latest",
+    });
+    return previewFramePair;
   }
 
   async waitForNextPreviewFramePair() {
@@ -1249,11 +1263,19 @@ export class JetsonRuntimeCaptureBackend {
       this.previewPublisher.pendingFrameWaiters.push({
         resolve: (framePayload) => {
           clearTimeout(stallTimer);
-          resolve(
-            createPreviewFramePairFromPayload(framePayload, {
-              sharedMemoryTransport: this.previewPublisher.sharedMemoryTransport,
-            }),
-          );
+          const previewFramePair = createPreviewFramePairFromPayload(framePayload, {
+            sharedMemoryTransport: this.previewPublisher.sharedMemoryTransport,
+          });
+          this.previewBridgeProbe?.recordConsumedFrame({
+            frameId:
+              typeof framePayload?.frame_id === "number" &&
+              Number.isFinite(framePayload.frame_id)
+                ? Math.max(0, Math.round(framePayload.frame_id))
+                : undefined,
+            consumedAtMs: this.nowFn(),
+            source: "waiter",
+          });
+          resolve(previewFramePair);
         },
         reject: (error) => {
           clearTimeout(stallTimer);
@@ -1329,14 +1351,25 @@ export class JetsonRuntimeCaptureBackend {
     }
 
     if (event.event_type === "preview_frame") {
+      const eventWithSenderTiming = {
+        ...event,
+        sender_received_at_ms: this.nowFn(),
+      };
       const frameId =
-        typeof event.frame_id === "number" && Number.isFinite(event.frame_id)
-          ? Math.max(0, Math.round(event.frame_id))
+        typeof eventWithSenderTiming.frame_id === "number" &&
+        Number.isFinite(eventWithSenderTiming.frame_id)
+          ? Math.max(0, Math.round(eventWithSenderTiming.frame_id))
           : this.previewPublisher.latestFrameId + 1;
-      this.previewPublisher.latestFramePayload = event;
+      const hasPendingWaiters = this.previewPublisher.pendingFrameWaiters.length > 0;
+      const overwroteUnconsumedLatest =
+        !hasPendingWaiters &&
+        this.previewPublisher.latestFrameId > this.previewPublisher.lastConsumedFrameId;
+      this.previewPublisher.latestFramePayload = eventWithSenderTiming;
       this.previewPublisher.latestFrameId = frameId;
       this.previewPublisher.state = "live";
-      this.previewPublisher.statusText = buildBridgePreviewFrameText(event);
+      this.previewPublisher.statusText = buildBridgePreviewFrameText(
+        eventWithSenderTiming,
+      );
       this.updateStatus({
         state: "running",
         detailText: buildBridgePreviewLifecycleText(
@@ -1346,7 +1379,13 @@ export class JetsonRuntimeCaptureBackend {
         lastError: undefined,
         captureHealthState: "healthy",
       });
-      this.resolvePendingPreviewFrameWaiters(event, frameId);
+      this.previewBridgeProbe?.recordAvailableFrame({
+        frameId,
+        availableAtMs: eventWithSenderTiming.sender_received_at_ms,
+        hasPendingWaiters,
+        overwroteUnconsumedLatest,
+      });
+      this.resolvePendingPreviewFrameWaiters(eventWithSenderTiming, frameId);
     }
   }
 
@@ -1629,6 +1668,16 @@ function createPreviewFramePairFromPayload(previewPayload, options = {}) {
     Number.isFinite(previewPayload.timestamp_ms)
       ? previewPayload.timestamp_ms
       : Date.now();
+  const publishedAtMs =
+    typeof previewPayload.published_at_ms === "number" &&
+    Number.isFinite(previewPayload.published_at_ms)
+      ? previewPayload.published_at_ms
+      : undefined;
+  const senderReceivedAtMs =
+    typeof previewPayload.sender_received_at_ms === "number" &&
+    Number.isFinite(previewPayload.sender_received_at_ms)
+      ? previewPayload.sender_received_at_ms
+      : undefined;
   const profileName =
     typeof previewPayload.profile_name === "string" &&
     previewPayload.profile_name.length > 0
@@ -1643,6 +1692,16 @@ function createPreviewFramePairFromPayload(previewPayload, options = {}) {
   const leftHeight = resolvePreviewEyeDimension(leftPayload.image_height);
   const rightWidth = resolvePreviewEyeDimension(rightPayload.image_width);
   const rightHeight = resolvePreviewEyeDimension(rightPayload.image_height);
+  const leftReceivedAtMs =
+    typeof leftPayload.received_at_ms === "number" &&
+    Number.isFinite(leftPayload.received_at_ms)
+      ? leftPayload.received_at_ms
+      : undefined;
+  const rightReceivedAtMs =
+    typeof rightPayload.received_at_ms === "number" &&
+    Number.isFinite(rightPayload.received_at_ms)
+      ? rightPayload.received_at_ms
+      : undefined;
   const { leftBuffer, rightBuffer } = resolvePreviewFrameBuffers(
     previewPayload,
     transportMode,
@@ -1715,6 +1774,12 @@ function createPreviewFramePairFromPayload(previewPayload, options = {}) {
       previewBridgeMode: "jetson_runtime_preview_bridge",
       previewTransport: transportMode,
       previewMode: previewPayload.mode,
+      previewFrameId: previewPayload.frame_id,
+      previewPairTimestampMs: timestampMs,
+      previewPublisherPublishedAtMs: publishedAtMs,
+      previewSenderReceivedAtMs: senderReceivedAtMs,
+      previewLeftReceivedAtMs: leftReceivedAtMs,
+      previewRightReceivedAtMs: rightReceivedAtMs,
       previewProfileName: profileName,
       previewCaptureDurationMs: previewPayload.capture_duration_ms,
       previewPublishFps: previewPayload.publish_fps,
@@ -1989,6 +2054,191 @@ function resolvePreviewPublisherFps(bridge) {
   }
 
   return 1;
+}
+
+class PreviewBridgeProbe {
+  constructor(options) {
+    this.targetFrames = options.targetFrames;
+    this.summaryPath = options.summaryPath;
+    this.availableTimestampsMs = [];
+    this.consumedTimestampsMs = [];
+    this.availableWithPendingWaiterCount = 0;
+    this.availableWithoutPendingWaiterCount = 0;
+    this.overwroteUnconsumedLatestCount = 0;
+    this.waiterConsumedCount = 0;
+    this.latestConsumedCount = 0;
+    this.skippedConsumedFrameCount = 0;
+    this.lastConsumedFrameId = undefined;
+    this.summaryWritten = false;
+  }
+
+  recordAvailableFrame(options) {
+    if (typeof options.availableAtMs === "number" && Number.isFinite(options.availableAtMs)) {
+      this.availableTimestampsMs.push(options.availableAtMs);
+    }
+    if (options.hasPendingWaiters) {
+      this.availableWithPendingWaiterCount += 1;
+    } else {
+      this.availableWithoutPendingWaiterCount += 1;
+    }
+    if (options.overwroteUnconsumedLatest) {
+      this.overwroteUnconsumedLatestCount += 1;
+    }
+  }
+
+  recordConsumedFrame(options) {
+    if (typeof options.consumedAtMs === "number" && Number.isFinite(options.consumedAtMs)) {
+      this.consumedTimestampsMs.push(options.consumedAtMs);
+    }
+    if (options.source === "waiter") {
+      this.waiterConsumedCount += 1;
+    } else {
+      this.latestConsumedCount += 1;
+    }
+    if (
+      typeof options.frameId === "number" &&
+      Number.isFinite(options.frameId) &&
+      typeof this.lastConsumedFrameId === "number"
+    ) {
+      this.skippedConsumedFrameCount += Math.max(
+        0,
+        Math.round(options.frameId) - this.lastConsumedFrameId - 1,
+      );
+    }
+    if (typeof options.frameId === "number" && Number.isFinite(options.frameId)) {
+      this.lastConsumedFrameId = Math.max(0, Math.round(options.frameId));
+    }
+    if (
+      !this.summaryWritten &&
+      this.consumedTimestampsMs.length >= this.targetFrames
+    ) {
+      this.writeSummary();
+    }
+  }
+
+  flushSummary() {
+    if (this.summaryWritten) {
+      return;
+    }
+    this.writeSummary();
+  }
+
+  writeSummary() {
+    this.summaryWritten = true;
+    const payload = {
+      targetFrames: this.targetFrames,
+      previewFrameAvailable: summarizeEventCadence(this.availableTimestampsMs),
+      previewFrameConsumed: summarizeEventCadence(this.consumedTimestampsMs),
+      availableWithPendingWaiterCount: this.availableWithPendingWaiterCount,
+      availableWithoutPendingWaiterCount: this.availableWithoutPendingWaiterCount,
+      overwroteUnconsumedLatestCount: this.overwroteUnconsumedLatestCount,
+      waiterConsumedCount: this.waiterConsumedCount,
+      latestConsumedCount: this.latestConsumedCount,
+      skippedConsumedFrameCount: this.skippedConsumedFrameCount,
+    };
+    fs.mkdirSync(path.dirname(this.summaryPath), { recursive: true });
+    fs.writeFileSync(this.summaryPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  }
+}
+
+function resolvePreviewBridgeProbe() {
+  if (!envVarEnabled(PREVIEW_BRIDGE_PROBE_ENABLED_ENV_VAR)) {
+    return undefined;
+  }
+
+  const targetFrames = resolvePositiveIntegerEnv(
+    PREVIEW_BRIDGE_PROBE_TARGET_FRAMES_ENV_VAR,
+    DEFAULT_PREVIEW_BRIDGE_PROBE_TARGET_FRAMES,
+  );
+  const summaryPath = process.env[PREVIEW_BRIDGE_PROBE_SUMMARY_PATH_ENV_VAR];
+  if (typeof summaryPath !== "string" || summaryPath.trim().length === 0) {
+    throw new Error(
+      `${PREVIEW_BRIDGE_PROBE_SUMMARY_PATH_ENV_VAR} must be set when ${PREVIEW_BRIDGE_PROBE_ENABLED_ENV_VAR} is enabled.`,
+    );
+  }
+
+  return new PreviewBridgeProbe({
+    targetFrames,
+    summaryPath: path.resolve(summaryPath.trim()),
+  });
+}
+
+function envVarEnabled(name) {
+  const value = process.env[name];
+  if (typeof value !== "string") {
+    return false;
+  }
+
+  const normalized = value.trim().toLowerCase();
+  return !["", "0", "false", "no", "off"].includes(normalized);
+}
+
+function resolvePositiveIntegerEnv(name, defaultValue) {
+  const rawValue = process.env[name];
+  if (typeof rawValue !== "string" || rawValue.trim().length === 0) {
+    return defaultValue;
+  }
+
+  const resolvedValue = Number.parseInt(rawValue.trim(), 10);
+  if (!Number.isFinite(resolvedValue) || resolvedValue <= 0) {
+    throw new Error(`${name} must be a positive integer.`);
+  }
+  return resolvedValue;
+}
+
+function summarizeEventCadence(timestampsMs) {
+  const orderedTimestamps = timestampsMs.filter(
+    (value) => typeof value === "number" && Number.isFinite(value),
+  );
+  const intervalsMs = [];
+  for (let index = 1; index < orderedTimestamps.length; index += 1) {
+    const intervalMs = orderedTimestamps[index] - orderedTimestamps[index - 1];
+    if (intervalMs > 0) {
+      intervalsMs.push(intervalMs);
+    }
+  }
+
+  return {
+    eventCount: orderedTimestamps.length,
+    achievedFpsAvg:
+      intervalsMs.length > 0
+        ? roundNumber(1000 / (intervalsMs.reduce((sum, value) => sum + value, 0) / intervalsMs.length))
+        : undefined,
+    intervalMs: summarizeNumberSeries(intervalsMs),
+    stallCountOver50ms: intervalsMs.filter((value) => value > 50).length,
+    stallCountOver75ms: intervalsMs.filter((value) => value > 75).length,
+  };
+}
+
+function summarizeNumberSeries(values) {
+  const numbers = values
+    .filter((value) => typeof value === "number" && Number.isFinite(value))
+    .sort((a, b) => a - b);
+  if (numbers.length === 0) {
+    return undefined;
+  }
+
+  const percentile = (fraction) => {
+    const index = Math.min(
+      numbers.length - 1,
+      Math.max(0, Math.ceil(numbers.length * fraction) - 1),
+    );
+    return numbers[index];
+  };
+  const average = numbers.reduce((sum, value) => sum + value, 0) / numbers.length;
+  return {
+    count: numbers.length,
+    min: roundNumber(numbers[0]),
+    p50: roundNumber(percentile(0.5)),
+    p95: roundNumber(percentile(0.95)),
+    p99: roundNumber(percentile(0.99)),
+    max: roundNumber(numbers[numbers.length - 1]),
+    avg: roundNumber(average),
+  };
+}
+
+function roundNumber(value) {
+  return Math.round(value * 100) / 100;
 }
 
 function resolvePreviewWaitTimeoutMs(bridge) {

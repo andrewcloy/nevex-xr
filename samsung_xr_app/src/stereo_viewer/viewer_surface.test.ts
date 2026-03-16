@@ -32,4 +32,40 @@ describe("PlaceholderViewerSurface", () => {
 
     unsubscribe();
   });
+
+  it("annotates presented frames with a local viewer timestamp", async () => {
+    const viewerSurface = new PlaceholderViewerSurface();
+
+    await viewerSurface.initialize();
+    viewerSurface.presentFrame({
+      frameId: 7,
+      timestampMs: 1000,
+      source: "live",
+      metadata: {
+        extras: {
+          browserTransportReceivedAtMs: 999,
+        },
+      },
+      left: {
+        eye: "left",
+        width: 1280,
+        height: 720,
+        format: "image",
+      },
+      right: {
+        eye: "right",
+        width: 1280,
+        height: 720,
+        format: "image",
+      },
+    });
+
+    expect(
+      viewerSurface.getSnapshot().currentFrame?.metadata?.extras?.viewerPresentedAtMs,
+    ).toBeTypeOf("number");
+    expect(
+      viewerSurface.getSnapshot().currentFrame?.metadata?.extras
+        ?.browserTransportReceivedAtMs,
+    ).toBe(999);
+  });
 });

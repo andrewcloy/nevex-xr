@@ -91,6 +91,7 @@ node ./scripts/jetson_sender_runtime.mjs \
   --provider camera \
   --capture-backend jetson \
   --jetson-preview-enabled true \
+  --jetson-profile headset_preview_720p60 \
   --image-mode binary_frame \
   --health-log \
   --health-log-interval-ms 3000
@@ -155,6 +156,28 @@ If XR connects but `Last message type` never reaches `stereo_frame`:
   error text
 - run `python3 app.py --mode preflight` from `NEVEX_XR/jetson_runtime` to rule
   out Jetson-side runtime issues
+
+## Current Single-Client Limitation
+
+The current Jetson preview bridge is validated for one live XR client at a time.
+
+- supported today: one sender WebSocket client using the preview bridge with
+  `headset_preview_720p60`
+- current limitation: a simultaneous second Jetson preview client can trigger
+  `Failed to create CaptureSession` while its per-client preview publisher is
+  starting
+- do not treat this as a transport or renderer regression for single-client
+  headset use; it is a known multi-client preview-publisher startup limitation
+
+Relevant code path today:
+
+- `samsung_xr_app/scripts/sender/sender_runtime.mjs`: each WebSocket client
+  enters `handleClientConnection()` and creates its own frame provider
+- `samsung_xr_app/scripts/sender/capture_backends/jetson_runtime_capture_backend.mjs`:
+  each Jetson preview-enabled provider calls `startPreviewPublisher()`, which
+  launches `jetson_runtime/app.py --mode stereo-preview-publisher`
+- on Jetson hardware, that second concurrent preview-publisher startup can fail
+  and surface as `Jetson preview publisher exited unexpectedly ... Failed to create CaptureSession`
 
 If Jetson control actions fail:
 

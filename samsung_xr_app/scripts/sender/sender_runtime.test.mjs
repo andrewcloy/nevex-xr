@@ -414,6 +414,7 @@ describe("sender runtime", () => {
     await waitFor(() => binaryMessages.length >= 1, 3000);
 
     const decodedFrame = decodeBinaryStereoFrameMessage(binaryMessages[0]);
+    const frameExtras = decodedFrame.envelope.payload?.extras ?? {};
 
     expect(
       jsonMessages.some((message) => {
@@ -425,6 +426,16 @@ describe("sender runtime", () => {
     ).toBe(true);
     expect(decodedFrame.envelope.messageType).toBe("stereo_frame");
     expect(decodedFrame.envelope.payload?.left?.image).toBeUndefined();
+    expect(frameExtras.fpsTarget).toBe(2);
+    expect(frameExtras.senderFrameReadyAtMs).toBeTypeOf("number");
+    expect(frameExtras.senderEnvelopeBuiltAtMs).toBeTypeOf("number");
+    expect(frameExtras.senderSocketSendAtMs).toBeTypeOf("number");
+    expect(frameExtras.senderEnvelopeBuiltAtMs).toBeGreaterThanOrEqual(
+      frameExtras.senderFrameReadyAtMs,
+    );
+    expect(frameExtras.senderSocketSendAtMs).toBeGreaterThanOrEqual(
+      frameExtras.senderEnvelopeBuiltAtMs,
+    );
     expect(decodedFrame.leftImageBytes.toString("utf8")).toBe(
       "jetson-preview-provider-frame",
     );
@@ -437,6 +448,226 @@ describe("sender runtime", () => {
       socket.once("close", resolve);
     });
     await closeServer(server);
+  });
+
+  it("shuts down normal disconnects without post-close frame provider errors", async () => {
+    activeFrameProvider = createDisconnectRaceProvider();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const server = await startJetsonSenderPrototype(
+      createRuntimeConfig({
+        fps: 100,
+      }),
+    );
+    await waitForServerListening(server);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected a TCP server address.");
+    }
+
+    const socket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`);
+    const messages = [];
+
+    socket.on("message", (data) => {
+      messages.push(JSON.parse(data.toString("utf8")));
+    });
+
+    await new Promise((resolve, reject) => {
+      socket.once("open", resolve);
+      socket.once("error", reject);
+    });
+
+    await waitFor(
+      () => messages.some((message) => message.messageType === "stereo_frame"),
+      3000,
+    );
+    await activeFrameProvider.waitForSecondCaptureStarted();
+
+    await new Promise((resolve) => {
+      socket.once("close", resolve);
+      socket.close();
+    });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100);
+    });
+
+    const errorLines = errorSpy.mock.calls.map((call) => {
+      return call
+        .map((entry) => {
+          return entry instanceof Error ? entry.message : String(entry);
+        })
+        .join(" ");
+    });
+
+    expect(
+      errorLines.some((line) => line.includes("frame provider error")),
+    ).toBe(false);
+    expect(
+      errorLines.some((line) => {
+        return (
+          line.includes("Provider is not started.") ||
+          line.includes("Camera snapshot provider is not running.")
+        );
+      }),
+    ).toBe(false);
+
+    await closeServer(server);
+  });
+
+  it("handles socket errors without post-teardown provider noise and accepts a new client", async () => {
+    activeFrameProvider = createDisconnectRaceProvider();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const server = await startJetsonSenderPrototype(
+      createRuntimeConfig({
+        fps: 100,
+      }),
+    );
+    await waitForServerListening(server);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected a TCP server address.");
+    }
+
+    const firstSocket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`);
+    const firstMessages = [];
+
+    firstSocket.on("message", (data) => {
+      firstMessages.push(JSON.parse(data.toString("utf8")));
+    });
+
+    await new Promise((resolve, reject) => {
+      firstSocket.once("open", resolve);
+      firstSocket.once("error", reject);
+    });
+
+    await waitFor(
+      () => firstMessages.some((message) => message.messageType === "stereo_frame"),
+      3000,
+    );
+    await activeFrameProvider.waitForSecondCaptureStarted();
+
+    const [serverSocket] = [...server.clients];
+    if (!serverSocket) {
+      throw new Error("Expected the server to track the connected client socket.");
+    }
+
+    const simulatedSocketError = new Error("Simulated interrupted connection.");
+    serverSocket.emit("error", simulatedSocketError);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+
+    await new Promise((resolve) => {
+      firstSocket.once("close", resolve);
+      serverSocket.terminate();
+    });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100);
+    });
+
+    const errorLines = errorSpy.mock.calls.map((call) => {
+      return call
+        .map((entry) => {
+          return entry instanceof Error ? entry.message : String(entry);
+        })
+        .join(" ");
+    });
+
+    expect(
+      errorLines.some((line) => {
+        return (
+          line.includes("socket error for") &&
+          line.includes("Simulated interrupted connection.")
+        );
+      }),
+    ).toBe(true);
+    expect(
+      errorLines.some((line) => line.includes("frame provider error")),
+    ).toBe(false);
+    expect(
+      errorLines.some((line) => {
+        return (
+          line.includes("Provider is not started.") ||
+          line.includes("Camera snapshot provider is not running.")
+        );
+      }),
+    ).toBe(false);
+
+    activeFrameProvider = createHealthyCameraProvider();
+    const secondSocket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`);
+    const secondMessages = [];
+
+    secondSocket.on("message", (data) => {
+      secondMessages.push(JSON.parse(data.toString("utf8")));
+    });
+
+    await new Promise((resolve, reject) => {
+      secondSocket.once("open", resolve);
+      secondSocket.once("error", reject);
+    });
+
+    await waitFor(
+      () => secondMessages.some((message) => message.messageType === "stereo_frame"),
+      3000,
+    );
+
+    secondSocket.close();
+    await new Promise((resolve) => {
+      secondSocket.once("close", resolve);
+    });
+    await closeServer(server);
+  });
+
+  it("shuts down active client frame providers on SIGTERM", async () => {
+    activeFrameProvider = createHealthyCameraProvider();
+    const stopSpy = vi.spyOn(activeFrameProvider, "stop");
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation(() => {});
+
+    const server = await startJetsonSenderPrototype(
+      createRuntimeConfig({
+        fps: 100,
+      }),
+    );
+    await waitForServerListening(server);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected a TCP server address.");
+    }
+
+    const socket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`);
+    const messages = [];
+
+    socket.on("message", (data) => {
+      messages.push(JSON.parse(data.toString("utf8")));
+    });
+
+    await new Promise((resolve, reject) => {
+      socket.once("open", resolve);
+      socket.once("error", reject);
+    });
+
+    await waitFor(
+      () => messages.some((message) => message.messageType === "stereo_frame"),
+      3000,
+    );
+
+    const socketClosed = new Promise((resolve) => {
+      socket.once("close", resolve);
+    });
+    const serverClosed = new Promise((resolve) => {
+      server.once("close", resolve);
+    });
+
+    process.emit("SIGTERM");
+
+    await socketClosed;
+    await serverClosed;
+    await waitFor(() => stopSpy.mock.calls.length >= 1, 3000);
+    await waitFor(() => exitSpy.mock.calls.length >= 1, 3000);
+
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(exitSpy).toHaveBeenCalledWith(0);
   });
 });
 
@@ -883,6 +1114,115 @@ function createJetsonPreviewBridgeProvider() {
       status.detailText = "Jetson preview live.";
       status.telemetryUpdatedAtMs = timestampMs;
       return createProviderFrame(frameIndex, timestampMs, baseFrameBytes);
+    },
+  };
+}
+
+function createDisconnectRaceProvider() {
+  let started = false;
+  let frameIndex = 0;
+  let releasePendingCapture;
+  let secondCaptureStartedResolve;
+  const secondCaptureStarted = new Promise((resolve) => {
+    secondCaptureStartedResolve = resolve;
+  });
+  const baseFrameBytes = Buffer.from("disconnect-race-provider-frame", "utf8");
+  const status = {
+    providerType: "camera",
+    providerDisplayName: "Disconnect Race Provider",
+    state: "idle",
+    detailText: "Idle",
+    lastError: undefined,
+    backendType: "gstreamer",
+    backendDisplayName: "Stubbed GStreamer Backend",
+    backendState: "running",
+    lastCaptureTimestampMs: undefined,
+    lastCaptureError: undefined,
+    leftDevice: "/dev/video0",
+    rightDevice: "/dev/video1",
+    capturesAttempted: 0,
+    capturesSucceeded: 0,
+    capturesFailed: 0,
+    lastSuccessfulCaptureTime: undefined,
+    lastCaptureDurationMs: undefined,
+    averageCaptureDurationMs: undefined,
+    effectiveFrameIntervalMs: 10,
+    consecutiveFailureCount: 0,
+    startupValidated: true,
+    gstLaunchPath: "/usr/bin/gst-launch-1.0",
+    captureHealthState: "healthy",
+    captureRetryCount: 0,
+    captureRetryDelayMs: 0,
+    recentRetryAttempts: 0,
+    currentRetryAttempt: 0,
+    transientFailureCount: 0,
+    recoveryCount: 0,
+    lastRecoveryTime: undefined,
+    lastTerminalFailureTime: undefined,
+    recentCaptureEvents: [],
+    telemetryUpdatedAtMs: Date.now(),
+  };
+
+  const recordSuccessfulCapture = () => {
+    const timestampMs = Date.now();
+    status.capturesAttempted = frameIndex;
+    status.capturesSucceeded = frameIndex;
+    status.lastSuccessfulCaptureTime = timestampMs;
+    status.lastCaptureTimestampMs = timestampMs;
+    status.lastFrameIndex = frameIndex;
+    status.lastFrameTimestampMs = timestampMs;
+    status.lastCaptureDurationMs = 10;
+    status.averageCaptureDurationMs = 10;
+    status.detailText = "Captured clean frame.";
+    status.lastError = undefined;
+    status.lastCaptureError = undefined;
+    status.telemetryUpdatedAtMs = timestampMs;
+    return createProviderFrame(frameIndex, timestampMs, baseFrameBytes);
+  };
+
+  return {
+    async start() {
+      started = true;
+      status.state = "running";
+      status.detailText = "Disconnect race provider running.";
+      status.telemetryUpdatedAtMs = Date.now();
+    },
+    async stop() {
+      started = false;
+      status.state = "stopped";
+      status.detailText = "Stopped.";
+      status.telemetryUpdatedAtMs = Date.now();
+      releasePendingCapture?.();
+      releasePendingCapture = undefined;
+    },
+    getStatus() {
+      return { ...status };
+    },
+    async getNextStereoFrame() {
+      if (!started) {
+        throw new Error("Provider is not started.");
+      }
+
+      frameIndex += 1;
+      if (frameIndex === 1) {
+        return recordSuccessfulCapture();
+      }
+
+      secondCaptureStartedResolve?.();
+      secondCaptureStartedResolve = undefined;
+      await new Promise((resolve) => {
+        releasePendingCapture = resolve;
+      });
+      releasePendingCapture = undefined;
+
+      if (!started) {
+        throw new Error("Provider is not started.");
+      }
+
+      return recordSuccessfulCapture();
+    },
+    waitForSecondCaptureStarted() {
+      return secondCaptureStarted;
     },
   };
 }

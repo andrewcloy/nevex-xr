@@ -11,6 +11,8 @@ import {
 
 const MAX_RETAINED_BINARY_FRAME_URL_SETS = 2;
 const MIN_CONNECT_TIMEOUT_MS = 3000;
+const WEBSOCKET_CONNECTING = 0;
+const WEBSOCKET_OPEN = 1;
 
 /**
  * Browser-friendly WebSocket constructor used by the prototype transport.
@@ -85,7 +87,7 @@ export class JetsonWebSocketTransportClient {
 
     if (this.socket) {
       const readyState = this.socket.readyState;
-      if (readyState === WebSocket.OPEN || readyState === WebSocket.CONNECTING) {
+      if (readyState === WEBSOCKET_OPEN || readyState === WEBSOCKET_CONNECTING) {
         return;
       }
     }
@@ -168,9 +170,10 @@ export class JetsonWebSocketTransportClient {
         return;
       }
 
+      const messageEventAtMs = Date.now();
       this.messageHandlingQueue = this.messageHandlingQueue
         .then(() => {
-          return this.handleMessage(socket, sessionId, event.data);
+          return this.handleMessage(socket, sessionId, event.data, messageEventAtMs);
         })
         .catch((error) => {
           if (!this.isActiveSocket(socket, sessionId)) {
@@ -264,8 +267,8 @@ export class JetsonWebSocketTransportClient {
 
     if (
       socket &&
-      (socket.readyState === WebSocket.OPEN ||
-        socket.readyState === WebSocket.CONNECTING)
+      (socket.readyState === WEBSOCKET_OPEN ||
+        socket.readyState === WEBSOCKET_CONNECTING)
     ) {
       socket.close(1000, "Manual disconnect");
     }
@@ -290,13 +293,13 @@ export class JetsonWebSocketTransportClient {
     }
 
     return (
-      this.socket.readyState === WebSocket.OPEN ||
-      this.socket.readyState === WebSocket.CONNECTING
+      this.socket.readyState === WEBSOCKET_OPEN ||
+      this.socket.readyState === WEBSOCKET_CONNECTING
     );
   }
 
   async sendMessageObject(message: unknown): Promise<void> {
-    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+    if (!this.socket || this.socket.readyState !== WEBSOCKET_OPEN) {
       throw new Error("WebSocket transport is not connected.");
     }
 
@@ -319,13 +322,14 @@ export class JetsonWebSocketTransportClient {
     socket: WebSocket,
     sessionId: number,
     rawData: unknown,
+    messageEventAtMs: number,
   ): Promise<void> {
     if (!this.isActiveSocket(socket, sessionId)) {
       return;
     }
 
     if (typeof rawData === "string") {
-      this.handleJsonMessage(socket, sessionId, rawData);
+      this.handleJsonMessage(socket, sessionId, rawData, messageEventAtMs);
       return;
     }
 
@@ -344,18 +348,20 @@ export class JetsonWebSocketTransportClient {
       return;
     }
 
-    this.handleBinaryMessage(socket, sessionId, binaryBytes);
+    this.handleBinaryMessage(socket, sessionId, binaryBytes, messageEventAtMs);
   }
 
   private handleJsonMessage(
     socket: WebSocket,
     sessionId: number,
     rawMessage: string,
+    messageEventAtMs: number,
   ): void {
     if (!this.isActiveSocket(socket, sessionId)) {
       return;
     }
 
+    const receivedAtMs = Date.now();
     const messageSizeBytes = measureUtf8ByteSize(rawMessage);
     const maxMessageBytes = this.activeConfig?.maxMessageBytes ?? 0;
     if (maxMessageBytes > 0 && messageSizeBytes > maxMessageBytes) {
@@ -381,6 +387,10 @@ export class JetsonWebSocketTransportClient {
       return;
     }
 
+    attachStereoFrameReceiptTimestamp(parsedMessage, {
+      messageEventAtMs,
+      receivedAtMs,
+    });
     const result = this.dispatcher.dispatchMessageObject(parsedMessage, {
       messageSizeBytes,
     });
@@ -391,7 +401,9 @@ export class JetsonWebSocketTransportClient {
     socket: WebSocket,
     sessionId: number,
     binaryBytes: ArrayBuffer | Uint8Array,
+    messageEventAtMs: number,
   ): void {
+    const receivedAtMs = Date.now();
     let decodedMessage;
     try {
       decodedMessage = decodeJetsonBinaryStereoFrameMessage(binaryBytes, {
@@ -413,6 +425,10 @@ export class JetsonWebSocketTransportClient {
       return;
     }
 
+    attachStereoFrameReceiptTimestamp(decodedMessage.envelope, {
+      messageEventAtMs,
+      receivedAtMs,
+    });
     const result = this.dispatcher.dispatchMessageObject(
       decodedMessage.envelope,
       {
@@ -521,6 +537,42 @@ export class JetsonWebSocketTransportClient {
   private isActiveSocket(socket: WebSocket, sessionId: number): boolean {
     return this.socket === socket && this.activeSessionId === sessionId;
   }
+}
+
+function attachStereoFrameReceiptTimestamp(
+  messageObject: unknown,
+  options: {
+    readonly messageEventAtMs: number;
+    readonly receivedAtMs: number;
+  },
+): void {
+  if (!messageObject || typeof messageObject !== "object" || Array.isArray(messageObject)) {
+    return;
+  }
+
+  const messageRecord = messageObject as Record<string, unknown>;
+  if (messageRecord["messageType"] !== "stereo_frame") {
+    return;
+  }
+
+  const payload = messageRecord["payload"];
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return;
+  }
+
+  const payloadRecord = payload as Record<string, unknown>;
+  const existingExtras =
+    payloadRecord["extras"] &&
+    typeof payloadRecord["extras"] === "object" &&
+    !Array.isArray(payloadRecord["extras"])
+      ? (payloadRecord["extras"] as Record<string, unknown>)
+      : {};
+
+  payloadRecord["extras"] = {
+    ...existingExtras,
+    browserMessageEventAtMs: options.messageEventAtMs,
+    browserTransportReceivedAtMs: options.receivedAtMs,
+  };
 }
 
 /**

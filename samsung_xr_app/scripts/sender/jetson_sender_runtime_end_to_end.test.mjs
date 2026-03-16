@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
 import { JetsonTransportAdapter } from "../../src/stereo_viewer/jetson_transport_adapter.ts";
 import { DEFAULT_SENDER_CONFIG } from "./sender_config.mjs";
 import { startJetsonSenderRuntime } from "./sender_runtime.mjs";
@@ -7,6 +8,7 @@ describe("Jetson sender runtime end-to-end", () => {
   const cleanupTasks = [];
 
   afterEach(async () => {
+    vi.unstubAllGlobals();
     while (cleanupTasks.length > 0) {
       const cleanup = cleanupTasks.pop();
       if (!cleanup) {
@@ -20,6 +22,7 @@ describe("Jetson sender runtime end-to-end", () => {
   it(
     "delivers live stereo frames from the canonical sender runtime into the XR transport adapter",
     async () => {
+      vi.stubGlobal("WebSocket", WebSocket);
       const server = await startJetsonSenderRuntime({
         ...DEFAULT_SENDER_CONFIG,
         host: "127.0.0.1",
@@ -120,6 +123,11 @@ describe("Jetson sender runtime end-to-end", () => {
       expect(sourceStatus.cameraTelemetry?.captureBackendName).toBe("simulated");
       expect(firstFrame.left.imageContent?.sourceKind).toBe("uri");
       expect(firstFrame.right.imageContent?.sourceKind).toBe("uri");
+      expect(firstFrame.metadata?.extras?.senderFrameReadyAtMs).toBeTypeOf("number");
+      expect(firstFrame.metadata?.extras?.senderSocketSendAtMs).toBeTypeOf("number");
+      expect(firstFrame.metadata?.extras?.browserTransportReceivedAtMs).toBeTypeOf(
+        "number",
+      );
     },
     10000,
   );

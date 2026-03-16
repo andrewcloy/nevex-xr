@@ -290,6 +290,137 @@ describe("DiagnosticsStore", () => {
     diagnosticsStore.dispose();
   });
 
+  it("prefers stereo_frame messaging in diagnostics while live frames are rendering", () => {
+    const settingsStore = new SettingsStore({
+      sourceMode: "live",
+    });
+    const diagnosticsStore = new DiagnosticsStore(settingsStore);
+    const nowMs = Date.now();
+
+    settingsStore.setLiveTransportLastMessage("source_status", 12, nowMs);
+    diagnosticsStore.recordViewerSnapshot({
+      ...createViewerSnapshot({
+        sourceState: "running",
+        captureHealthState: "healthy",
+        telemetryReceivedAtMs: nowMs,
+      }),
+      renderStatusText: "Rendering live stereo frame #7 (left / right)",
+      currentFrame: {
+        frameId: 7,
+        timestampMs: nowMs,
+        source: "live",
+        left: createFrameEye("left"),
+        right: createFrameEye("right"),
+      },
+    });
+
+    expect(diagnosticsStore.getSnapshot().transportLastMessageType).toBe(
+      "stereo_frame (rendering active; latest control message source_status)",
+    );
+
+    diagnosticsStore.dispose();
+  });
+
+  it("preserves the last rendered stereo_frame size across later control messages", () => {
+    const settingsStore = new SettingsStore({
+      sourceMode: "live",
+    });
+    const diagnosticsStore = new DiagnosticsStore(settingsStore);
+    const nowMs = Date.now();
+
+    settingsStore.update({
+      liveTransportLastMessageType: "stereo_frame",
+      liveTransportLastSequence: 12,
+      liveTransportLastMessageTimestampMs: nowMs,
+      liveTransportLastMessageSizeBytes: 45519,
+    });
+    diagnosticsStore.recordViewerSnapshot({
+      ...createViewerSnapshot({
+        sourceState: "running",
+        captureHealthState: "healthy",
+        telemetryReceivedAtMs: nowMs,
+      }),
+      renderStatusText: "Rendering live stereo frame #7 (left / right)",
+      currentFrame: {
+        frameId: 7,
+        timestampMs: nowMs,
+        source: "live",
+        left: createFrameEye("left"),
+        right: createFrameEye("right"),
+      },
+    });
+
+    settingsStore.update({
+      liveTransportLastMessageType: "source_status",
+      liveTransportLastSequence: 13,
+      liveTransportLastMessageTimestampMs: nowMs + 1,
+      liveTransportLastMessageSizeBytes: 1024,
+    });
+
+    expect(diagnosticsStore.getSnapshot().transportLastMessageSizeBytes).toBe(45519);
+
+    diagnosticsStore.dispose();
+  });
+
+  it("treats active live frame rendering as freshness evidence", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-03-12T12:10:00.000Z"));
+
+    const settingsStore = new SettingsStore({
+      sourceMode: "live",
+    });
+    const diagnosticsStore = new DiagnosticsStore(settingsStore, {
+      staleThresholdMs: 1000,
+      pollIntervalMs: 100,
+    });
+    const firstTelemetryReceivedAtMs = Date.now();
+
+    diagnosticsStore.recordViewerSnapshot({
+      ...createViewerSnapshot({
+        sourceState: "running",
+        captureHealthState: "healthy",
+        telemetryReceivedAtMs: firstTelemetryReceivedAtMs,
+      }),
+      renderStatusText: "Rendering live stereo frame #1",
+      currentFrame: {
+        frameId: 1,
+        timestampMs: firstTelemetryReceivedAtMs,
+        source: "live",
+        left: createFrameEye("left"),
+        right: createFrameEye("right"),
+      },
+    });
+
+    vi.advanceTimersByTime(1500);
+
+    expect(diagnosticsStore.getSnapshot().sourceHealthState).toBe("telemetry_stale");
+
+    const secondFrameObservedAtMs = Date.now();
+    diagnosticsStore.recordViewerSnapshot({
+      ...createViewerSnapshot({
+        sourceState: "running",
+        captureHealthState: "healthy",
+        telemetryReceivedAtMs: firstTelemetryReceivedAtMs,
+      }),
+      renderStatusText: "Rendering live stereo frame #2",
+      currentFrame: {
+        frameId: 2,
+        timestampMs: secondFrameObservedAtMs,
+        source: "live",
+        left: createFrameEye("left"),
+        right: createFrameEye("right"),
+      },
+    });
+
+    expect(diagnosticsStore.getSnapshot().cameraTelemetry?.telemetryCurrent).toBe(true);
+    expect(diagnosticsStore.getSnapshot().cameraTelemetry?.telemetryUpdatedAtMs).toBe(
+      secondFrameObservedAtMs,
+    );
+    expect(diagnosticsStore.getSnapshot().sourceHealthState).toBe("healthy");
+
+    diagnosticsStore.dispose();
+  });
+
   it("defaults optional subsystem telemetry to unavailable when hardware is absent", () => {
     const settingsStore = new SettingsStore({
       sourceMode: "live",

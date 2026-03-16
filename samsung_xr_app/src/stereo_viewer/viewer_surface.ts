@@ -202,15 +202,16 @@ export class PlaceholderViewerSurface implements ViewerSurface {
 
   presentFrame(frame: StereoFrame): void {
     const frameSourceStatus = this.activeFrameSource?.getStatus();
+    const presentedFrame = annotatePresentedFrame(frame, Date.now());
     this.snapshot = {
       ...this.snapshot,
-      source: frame.source,
-      frameSourceId: frameSourceStatus?.info.id ?? frame.metadata?.sourceId,
+      source: presentedFrame.source,
+      frameSourceId: frameSourceStatus?.info.id ?? presentedFrame.metadata?.sourceId,
       frameSourceStatus,
-      activeSceneId: frame.metadata?.sceneId,
-      currentFrame: frame,
-      renderStatusText: createRenderStatusText(frame),
-      presentation: createPresentationModel(frame, this.presentationOptions),
+      activeSceneId: presentedFrame.metadata?.sceneId,
+      currentFrame: presentedFrame,
+      renderStatusText: createRenderStatusText(presentedFrame),
+      presentation: createPresentationModel(presentedFrame, this.presentationOptions),
     };
     this.emit();
   }
@@ -387,6 +388,25 @@ function createRenderStatusText(frame: StereoFrame): string {
     frame.right.contentLabel ?? frame.right.debugPattern?.markerText ?? "right";
 
   return `Rendering ${frame.source} stereo frame #${frame.frameId} (${leftLabel} / ${rightLabel})`;
+}
+
+function annotatePresentedFrame(
+  frame: StereoFrame,
+  presentedAtMs: number,
+): StereoFrame {
+  const existingMetadata = frame.metadata;
+  const existingExtras = existingMetadata?.extras ?? {};
+
+  return {
+    ...frame,
+    metadata: {
+      ...(existingMetadata ?? {}),
+      extras: {
+        ...existingExtras,
+        viewerPresentedAtMs: presentedAtMs,
+      },
+    },
+  };
 }
 
 function createSourceStatusText(

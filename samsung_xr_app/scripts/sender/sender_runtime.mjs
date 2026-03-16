@@ -22,6 +22,8 @@ import { createThermalFrameProvider } from "./thermal/thermal_frame_provider_fac
 
 const MIN_SOURCE_STATUS_HEARTBEAT_INTERVAL_MS = 250;
 const MAX_SOURCE_STATUS_HEARTBEAT_INTERVAL_MS = 1000;
+const SIGNAL_SHUTDOWN_FORCE_SOCKET_CLOSE_DELAY_MS = 1000;
+const SIGNAL_SHUTDOWN_GRACE_MS = 4000;
 const SOURCE_STATUS_CAMERA_TELEMETRY_NON_NEGATIVE_NUMBER_FIELDS = new Set([
   "capturesAttempted",
   "capturesSucceeded",
@@ -70,12 +72,16 @@ export async function startJetsonSenderRuntime(config) {
     port: config.port,
     path: config.path,
   });
+  const activeConnectionShutdowns = new Set();
+  const signalHandlers = new Map();
+  let signalShutdownPromise;
 
   server.on("connection", (socket, request) => {
     void handleClientConnection({
       socket,
       config,
       remoteLabel: `${request.socket.remoteAddress ?? "unknown"}:${request.socket.remotePort ?? "?"}`,
+      activeConnectionShutdowns,
     }).catch((error) => {
       console.error("[sender-prototype] unhandled client connection error:", error);
     });
@@ -85,13 +91,85 @@ export async function startJetsonSenderRuntime(config) {
     console.error("[sender-prototype] server error:", error);
   });
 
-  for (const signal of ["SIGINT", "SIGTERM"]) {
-    process.on(signal, () => {
-      console.log(`[sender-prototype] shutting down on ${signal}`);
-      server.close(() => {
-        process.exit(0);
+  const removeSignalHandlers = () => {
+    for (const [signal, handler] of signalHandlers) {
+      process.removeListener(signal, handler);
+    }
+    signalHandlers.clear();
+  };
+
+  server.once("close", removeSignalHandlers);
+
+  const shutdownOnSignal = (signal) => {
+    if (signalShutdownPromise) {
+      return signalShutdownPromise;
+    }
+
+    console.log(`[sender-prototype] shutting down on ${signal}`);
+    signalShutdownPromise = (async () => {
+      const serverClosedPromise = new Promise((resolve) => {
+        try {
+          server.close(() => {
+            resolve(undefined);
+          });
+        } catch {
+          resolve(undefined);
+        }
       });
+
+      const connectionShutdownPromises = Array.from(activeConnectionShutdowns, (shutdownConnection) => {
+        return Promise.resolve()
+          .then(() => shutdownConnection())
+          .catch(() => {});
+      });
+
+      for (const client of server.clients) {
+        try {
+          client.close(1001, "server_shutdown");
+        } catch {}
+      }
+
+      const forceSocketCloseTimer = setTimeout(() => {
+        for (const client of server.clients) {
+          if (client.readyState !== WebSocket.CLOSED) {
+            try {
+              client.terminate();
+            } catch {}
+          }
+        }
+      }, SIGNAL_SHUTDOWN_FORCE_SOCKET_CLOSE_DELAY_MS);
+      forceSocketCloseTimer.unref?.();
+
+      const shutdownDeadlinePromise = new Promise((resolve) => {
+        const deadlineTimer = setTimeout(() => {
+          resolve(undefined);
+        }, SIGNAL_SHUTDOWN_GRACE_MS);
+        deadlineTimer.unref?.();
+      });
+
+      await Promise.race([
+        Promise.allSettled([serverClosedPromise, ...connectionShutdownPromises]),
+        shutdownDeadlinePromise,
+      ]);
+
+      clearTimeout(forceSocketCloseTimer);
+      removeSignalHandlers();
+      process.exit(0);
+    })().catch((error) => {
+      console.error(`[sender-prototype] shutdown on ${signal} failed:`, error);
+      removeSignalHandlers();
+      process.exit(1);
     });
+
+    return signalShutdownPromise;
+  };
+
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    const handler = () => {
+      void shutdownOnSignal(signal);
+    };
+    signalHandlers.set(signal, handler);
+    process.on(signal, handler);
   }
 
   return server;
@@ -211,7 +289,7 @@ export async function runJetsonSenderRuntimeCli(
 }
 
 async function handleClientConnection(options) {
-  const { socket, config, remoteLabel } = options;
+  const { socket, config, remoteLabel, activeConnectionShutdowns } = options;
   const frameProvider = createFrameProvider(config);
   const thermalFrameProvider = createThermalFrameProvider(config);
   const irIlluminatorController = createIrIlluminatorController(config);
@@ -223,6 +301,9 @@ async function handleClientConnection(options) {
   let lastHealthTransitionKey;
   let heartbeatDropLogged = false;
   let warnedOversize = false;
+  let clientShuttingDown = false;
+  let shutdownPromise;
+  let shutdownLogEmitted = false;
   const connectionStartedAtMs = Date.now();
 
   console.log(`[sender-prototype] client connected from ${remoteLabel}`);
@@ -247,6 +328,7 @@ async function handleClientConnection(options) {
       return;
     }
 
+    annotateStereoFrameEnvelopeSendAt(envelope);
     const serializedEnvelope = JSON.stringify(envelope);
     const byteSize = Buffer.byteLength(serializedEnvelope, "utf8");
     warnIfPayloadOversize(byteSize);
@@ -265,6 +347,7 @@ async function handleClientConnection(options) {
       return;
     }
 
+    annotateStereoFrameEnvelopeSendAt(envelope);
     const binaryMessage = encodeBinaryStereoFrameMessage({
       envelope,
       leftImageBytes: providerFrame.left.bytes,
@@ -296,6 +379,48 @@ async function handleClientConnection(options) {
     clearTimeout(frameTimer);
     frameTimer = undefined;
   };
+
+  const isClientConnectionActive = () => {
+    return !clientShuttingDown && socket.readyState === WebSocket.OPEN;
+  };
+
+  const emitShutdownLog = (error) => {
+    if (shutdownLogEmitted) {
+      return;
+    }
+
+    shutdownLogEmitted = true;
+    if (error) {
+      console.error(`[sender-prototype] socket error for ${remoteLabel}:`, error);
+      return;
+    }
+
+    console.log(`[sender-prototype] client disconnected from ${remoteLabel}`);
+  };
+
+  const shutdownClientConnection = async () => {
+    if (shutdownPromise) {
+      await shutdownPromise;
+      return;
+    }
+
+    clientShuttingDown = true;
+    clearScheduledFrame();
+    clearInterval(sourceStatusTimer);
+    clearInterval(healthLogTimer);
+    shutdownPromise = (async () => {
+      await frameProvider.stop().catch(() => {});
+      await thermalFrameProvider?.stop().catch(() => {});
+      await irIlluminatorController.stop().catch(() => {});
+    })();
+    try {
+      await shutdownPromise;
+    } finally {
+      activeConnectionShutdowns?.delete(shutdownClientConnection);
+    }
+  };
+
+  activeConnectionShutdowns?.add(shutdownClientConnection);
 
   const sendSourceStatus = (overrides = {}, timestampMs = Date.now()) => {
     if (
@@ -402,12 +527,23 @@ async function handleClientConnection(options) {
   };
 
   const sendStereoFrame = async () => {
+    if (!isClientConnectionActive()) {
+      return undefined;
+    }
+
     try {
       const providerFrame = await frameProvider.getNextStereoFrame();
+      if (!isClientConnectionActive()) {
+        return undefined;
+      }
       const thermalFrame = await captureThermalFrameSafely({
         thermalFrameProvider,
         remoteLabel,
       });
+      if (!isClientConnectionActive()) {
+        return undefined;
+      }
+      const senderFrameReadyAtMs = Date.now();
       frameId += 1;
       sendSourceStatus(
         {
@@ -416,6 +552,7 @@ async function handleClientConnection(options) {
         },
         providerFrame.timestampMs,
       );
+      const senderEnvelopeBuiltAtMs = Date.now();
       const stereoFrameEnvelope = buildStereoFrameEnvelope(
         createStereoFramePayload({
           config,
@@ -423,6 +560,10 @@ async function handleClientConnection(options) {
           providerFrame,
           thermalFrame,
           thermalStatus: thermalFrameProvider?.getStatus(),
+          additionalExtras: {
+            senderFrameReadyAtMs,
+            senderEnvelopeBuiltAtMs,
+          },
         }),
         {
           timestampMs: providerFrame.timestampMs,
@@ -437,6 +578,9 @@ async function handleClientConnection(options) {
       return providerFrame;
     } catch (error) {
       clearScheduledFrame();
+      if (clientShuttingDown) {
+        return undefined;
+      }
       console.error(
         `[sender-prototype] frame provider error for ${remoteLabel}:`,
         error,
@@ -447,15 +591,27 @@ async function handleClientConnection(options) {
   };
 
   const scheduleNextFrame = (delayMs) => {
+    if (!isClientConnectionActive()) {
+      return;
+    }
+
     clearScheduledFrame();
     frameTimer = setTimeout(() => {
+      frameTimer = undefined;
+      if (!isClientConnectionActive()) {
+        return;
+      }
       void sendStereoFrameLoop();
     }, Math.max(0, Math.round(delayMs)));
   };
 
   const sendStereoFrameLoop = async () => {
+    if (!isClientConnectionActive()) {
+      return;
+    }
+
     const providerFrame = await sendStereoFrame();
-    if (!providerFrame) {
+    if (!providerFrame || !isClientConnectionActive()) {
       return;
     }
 
@@ -809,28 +965,25 @@ async function handleClientConnection(options) {
   }
 
   socket.on("close", async () => {
-    clearScheduledFrame();
-    clearInterval(sourceStatusTimer);
-    clearInterval(healthLogTimer);
-    await frameProvider.stop().catch(() => {});
-    await thermalFrameProvider?.stop().catch(() => {});
-    await irIlluminatorController.stop().catch(() => {});
-    console.log(`[sender-prototype] client disconnected from ${remoteLabel}`);
+    await shutdownClientConnection();
+    emitShutdownLog();
   });
 
   socket.on("error", async (error) => {
-    clearScheduledFrame();
-    clearInterval(sourceStatusTimer);
-    clearInterval(healthLogTimer);
-    await frameProvider.stop().catch(() => {});
-    await thermalFrameProvider?.stop().catch(() => {});
-    await irIlluminatorController.stop().catch(() => {});
-    console.error(`[sender-prototype] socket error for ${remoteLabel}:`, error);
+    await shutdownClientConnection();
+    emitShutdownLog(error);
   });
 }
 
 function createStereoFramePayload(options) {
-  const { config, frameId, providerFrame, thermalFrame, thermalStatus } = options;
+  const {
+    config,
+    frameId,
+    providerFrame,
+    thermalFrame,
+    thermalStatus,
+    additionalExtras,
+  } = options;
 
   return {
     frameId,
@@ -849,6 +1002,7 @@ function createStereoFramePayload(options) {
       imageMode: config.imageMode,
       providerType: providerFrame.providerType,
       ...sanitizePrimitiveMetadataRecord(providerFrame.extras),
+      ...sanitizePrimitiveMetadataRecord(additionalExtras),
     },
     overlay: {
       label:
@@ -889,6 +1043,27 @@ function createStereoFramePayload(options) {
       config.imageMode,
     ),
   };
+}
+
+function annotateStereoFrameEnvelopeSendAt(envelope) {
+  if (!envelope || envelope.messageType !== "stereo_frame") {
+    return envelope;
+  }
+
+  const payload = envelope.payload;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return envelope;
+  }
+
+  const existingExtras =
+    payload.extras && typeof payload.extras === "object" && !Array.isArray(payload.extras)
+      ? payload.extras
+      : {};
+  payload.extras = {
+    ...existingExtras,
+    senderSocketSendAtMs: Date.now(),
+  };
+  return envelope;
 }
 
 async function captureThermalFrameSafely(options) {
@@ -1548,6 +1723,14 @@ function resolveNextStereoFrameDelayMs(config, providerFrame) {
 
   if (typeof replayDelayMs === "number" && Number.isFinite(replayDelayMs)) {
     return Math.max(0, replayDelayMs);
+  }
+
+  if (
+    config.provider === "camera" &&
+    config.captureBackend === "jetson" &&
+    config.jetsonPreviewEnabled
+  ) {
+    return 0;
   }
 
   return Math.max(1, Math.round(1000 / config.fps));

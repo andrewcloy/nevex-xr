@@ -155,6 +155,7 @@ describe("JetsonRuntimeCaptureBackend", () => {
   });
 
   it("pulls Jetson-authored preview frames from the persistent preview publisher", async () => {
+    const senderReceivedAtMs = 1710201600042;
     const backend = new JetsonRuntimeCaptureBackend(
       {
         jetsonRuntimeAppPath: "/repo/jetson_runtime/app.py",
@@ -171,6 +172,7 @@ describe("JetsonRuntimeCaptureBackend", () => {
             createPreviewPublisherFramePayload(),
           ],
         }),
+        nowFn: () => senderReceivedAtMs,
       },
     );
 
@@ -182,6 +184,13 @@ describe("JetsonRuntimeCaptureBackend", () => {
     expect(capturedPair.left.byteSize).toBeGreaterThan(0);
     expect(capturedPair.right.byteSize).toBeGreaterThan(0);
     expect(capturedPair.tags).toContain("runtime_preview");
+    expect(capturedPair.extras.previewFrameId).toBe(1);
+    expect(capturedPair.extras.previewPairTimestampMs).toBe(1710201600000);
+    expect(capturedPair.extras.previewPublisherPublishedAtMs).toBe(1710201600016);
+    expect(capturedPair.extras.previewSenderReceivedAtMs).toBe(senderReceivedAtMs);
+    expect(capturedPair.extras.previewLeftReceivedAtMs).toBe(1710201600000);
+    expect(capturedPair.extras.previewRightReceivedAtMs).toBe(1710201600000);
+    expect(capturedPair.extras.previewPublishFps).toBe(2);
     expect(status.bridgeMode).toBe("jetson_runtime_preview_bridge");
     expect(status.frameSourceMode).toBe("camera");
     expect(status.detailText).toContain("Jetson preview live.");
@@ -592,6 +601,7 @@ function createPreviewPublisherFramePayload() {
     transport_mode: "shared_memory",
     frame_id: 1,
     timestamp_ms: 1710201600000,
+    published_at_ms: 1710201600016,
     profile_name: "headset_preview_720p60",
     publish_fps: 2,
     left: {

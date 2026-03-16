@@ -262,11 +262,13 @@ export class DiagnosticsStore {
     private readonly settingsStore: SettingsStore,
     options: DiagnosticsStoreOptions = {},
   ) {
-    this.nowFn = options.nowFn ?? Date.now;
+    this.nowFn = options.nowFn ?? (() => Date.now());
     this.staleThresholdMs =
       options.staleThresholdMs ?? DEFAULT_SOURCE_TELEMETRY_STALE_THRESHOLD_MS;
-    this.setIntervalFn = options.setIntervalFn ?? setInterval;
-    this.clearIntervalFn = options.clearIntervalFn ?? clearInterval;
+    this.setIntervalFn =
+      options.setIntervalFn ?? globalThis.setInterval.bind(globalThis);
+    this.clearIntervalFn =
+      options.clearIntervalFn ?? globalThis.clearInterval.bind(globalThis);
     this.snapshot = createSnapshotFromSettings(settingsStore.getSnapshot());
     this.settingsUnsubscribe = this.settingsStore.subscribe((settings) => {
       this.handleSettingsSnapshot(settings);
@@ -293,11 +295,16 @@ export class DiagnosticsStore {
    * Records the latest viewer state and derives placeholder render diagnostics.
    */
   recordViewerSnapshot(viewerSnapshot: ViewerSurfaceSnapshot): void {
+    const nowMs = this.nowFn();
     const frameTimestampMs = viewerSnapshot.currentFrame?.timestampMs;
     const nextFpsEstimate = estimateFps(
       this.lastFrameTimestampMs,
       frameTimestampMs,
       this.snapshot.fpsEstimate,
+    );
+    const liveFrameObservedAtMs = resolveLiveFrameObservedAtMs(
+      viewerSnapshot,
+      nowMs,
     );
 
     this.lastFrameTimestampMs = frameTimestampMs;
@@ -305,8 +312,9 @@ export class DiagnosticsStore {
     const cameraTelemetry = extractCameraTelemetry(
       viewerSnapshot.frameSourceStatus,
       viewerSnapshot.currentFrame?.metadata,
-      this.nowFn(),
+      nowMs,
       this.staleThresholdMs,
+      liveFrameObservedAtMs,
     );
     const settings = this.settingsStore.getSnapshot();
     const thermalTelemetry = extractThermalTelemetry(
@@ -334,6 +342,22 @@ export class DiagnosticsStore {
     const sourceHealthState = deriveSourceHealthState(
       viewerSnapshot.frameSourceStatus?.state,
       cameraTelemetry,
+    );
+    const transportLastMessageType = deriveTransportLastMessageType(
+      settings.liveTransportLastMessageType,
+      viewerSnapshot.source,
+      viewerSnapshot.frameSourceStatus?.state,
+      viewerSnapshot.frameSourceStatus?.lastFrameId,
+      viewerSnapshot.renderStatusText,
+    );
+    const transportLastMessageSizeBytes = deriveTransportLastMessageSizeBytes(
+      settings.liveTransportLastMessageType,
+      settings.liveTransportLastMessageSizeBytes,
+      viewerSnapshot.source,
+      viewerSnapshot.frameSourceStatus?.state,
+      viewerSnapshot.frameSourceStatus?.lastFrameId,
+      viewerSnapshot.renderStatusText,
+      this.snapshot.transportLastMessageSizeBytes,
     );
 
     this.snapshot = {
@@ -364,6 +388,8 @@ export class DiagnosticsStore {
       sourceStatusText: viewerSnapshot.frameSourceStatus?.statusText,
       sourceHealthState,
       sourceHealthText: formatSourceHealthText(sourceHealthState),
+      transportLastMessageType,
+      transportLastMessageSizeBytes,
       cameraTelemetry,
       thermalTelemetry,
       irIlluminatorTelemetry,
@@ -403,6 +429,22 @@ export class DiagnosticsStore {
         settings.mediaVolume,
         settings.mediaMuted,
       );
+    const transportLastMessageType = deriveTransportLastMessageType(
+      settings.liveTransportLastMessageType,
+      this.snapshot.viewerSource,
+      this.snapshot.sourceLifecycleState,
+      this.snapshot.sourceLastFrameId,
+      this.snapshot.renderStatusText,
+    );
+    const transportLastMessageSizeBytes = deriveTransportLastMessageSizeBytes(
+      settings.liveTransportLastMessageType,
+      settings.liveTransportLastMessageSizeBytes,
+      this.snapshot.viewerSource,
+      this.snapshot.sourceLifecycleState,
+      this.snapshot.sourceLastFrameId,
+      this.snapshot.renderStatusText,
+      this.snapshot.transportLastMessageSizeBytes,
+    );
 
     this.snapshot = {
       ...this.snapshot,
@@ -421,10 +463,10 @@ export class DiagnosticsStore {
       transportStatusText: settings.liveTransportStatusText,
       transportErrorText: settings.liveTransportErrorText,
       transportParseErrorText: settings.liveTransportParseErrorText,
-      transportLastMessageType: settings.liveTransportLastMessageType,
+      transportLastMessageType,
       transportLastSequence: settings.liveTransportLastSequence,
       transportLastMessageTimestampMs: settings.liveTransportLastMessageTimestampMs,
-      transportLastMessageSizeBytes: settings.liveTransportLastMessageSizeBytes,
+      transportLastMessageSizeBytes,
       transportSequenceHealth: settings.liveTransportSequenceHealth,
       transportCapabilities: settings.liveTransportCapabilities,
       senderName: settings.liveTransportCapabilities?.senderName,
@@ -506,10 +548,24 @@ function createSnapshotFromSettings(
     transportStatusText: settings.liveTransportStatusText,
     transportErrorText: settings.liveTransportErrorText,
     transportParseErrorText: settings.liveTransportParseErrorText,
-    transportLastMessageType: settings.liveTransportLastMessageType,
+    transportLastMessageType: deriveTransportLastMessageType(
+      settings.liveTransportLastMessageType,
+      "none",
+      undefined,
+      undefined,
+      settings.renderStatusText,
+    ),
     transportLastSequence: settings.liveTransportLastSequence,
     transportLastMessageTimestampMs: settings.liveTransportLastMessageTimestampMs,
-    transportLastMessageSizeBytes: settings.liveTransportLastMessageSizeBytes,
+    transportLastMessageSizeBytes: deriveTransportLastMessageSizeBytes(
+      settings.liveTransportLastMessageType,
+      settings.liveTransportLastMessageSizeBytes,
+      "none",
+      undefined,
+      undefined,
+      settings.renderStatusText,
+      undefined,
+    ),
     transportSequenceHealth: settings.liveTransportSequenceHealth,
     transportCapabilities: settings.liveTransportCapabilities,
     senderName: settings.liveTransportCapabilities?.senderName,
@@ -617,11 +673,95 @@ function mapTransportConnectionStatusText(
   return "Disconnected";
 }
 
+function deriveTransportLastMessageType(
+  transportLastMessageType: string | undefined,
+  viewerSource: ViewerSurfaceSnapshot["source"],
+  sourceLifecycleState: StereoFrameSourceState | undefined,
+  sourceLastFrameId: number | undefined,
+  renderStatusText: string,
+): string | undefined {
+  if (
+    !isLiveStereoFrameRenderActive(
+      viewerSource,
+      sourceLifecycleState,
+      sourceLastFrameId,
+      renderStatusText,
+    )
+  ) {
+    return transportLastMessageType;
+  }
+
+  if (
+    transportLastMessageType === undefined ||
+    transportLastMessageType === "stereo_frame"
+  ) {
+    return transportLastMessageType ?? "stereo_frame";
+  }
+
+  return `stereo_frame (rendering active; latest control message ${transportLastMessageType})`;
+}
+
+function deriveTransportLastMessageSizeBytes(
+  transportLastMessageType: string | undefined,
+  transportLastMessageSizeBytes: number | undefined,
+  viewerSource: ViewerSurfaceSnapshot["source"],
+  sourceLifecycleState: StereoFrameSourceState | undefined,
+  sourceLastFrameId: number | undefined,
+  renderStatusText: string,
+  previousDisplayedSizeBytes: number | undefined,
+): number | undefined {
+  if (
+    !isLiveStereoFrameRenderActive(
+      viewerSource,
+      sourceLifecycleState,
+      sourceLastFrameId,
+      renderStatusText,
+    )
+  ) {
+    return transportLastMessageSizeBytes;
+  }
+
+  if (
+    transportLastMessageType === "stereo_frame" &&
+    typeof transportLastMessageSizeBytes === "number"
+  ) {
+    return transportLastMessageSizeBytes;
+  }
+
+  return previousDisplayedSizeBytes ?? transportLastMessageSizeBytes;
+}
+
+function resolveLiveFrameObservedAtMs(
+  viewerSnapshot: ViewerSurfaceSnapshot,
+  observedAtMs: number,
+): number | undefined {
+  return viewerSnapshot.source === "live" &&
+    viewerSnapshot.currentFrame?.source === "live" &&
+    viewerSnapshot.frameSourceStatus?.state === "running"
+    ? observedAtMs
+    : undefined;
+}
+
+function isLiveStereoFrameRenderActive(
+  viewerSource: ViewerSurfaceSnapshot["source"],
+  sourceLifecycleState: StereoFrameSourceState | undefined,
+  sourceLastFrameId: number | undefined,
+  renderStatusText: string,
+): boolean {
+  return (
+    viewerSource === "live" &&
+    sourceLifecycleState === "running" &&
+    typeof sourceLastFrameId === "number" &&
+    renderStatusText.includes("stereo frame #")
+  );
+}
+
 function extractCameraTelemetry(
   sourceStatus: StereoFrameSourceStatusSnapshot | undefined,
   metadata: StereoFrameMetadata | undefined,
   nowMs: number,
   staleThresholdMs: number,
+  frameObservedAtMs: number | undefined = undefined,
 ): CameraTelemetrySnapshot | undefined {
   const metadataTelemetry = extractCameraTelemetryFromMetadataExtras(
     metadata?.extras,
@@ -646,7 +786,13 @@ function extractCameraTelemetry(
 
   return refreshCameraTelemetrySnapshot(
     deriveCameraFallbackTelemetry(
-      mergedTelemetry,
+      {
+        ...mergedTelemetry,
+        telemetryUpdatedAtMs: resolveMostRecentObservedTimestamp(
+          mergedTelemetry.telemetryUpdatedAtMs,
+          frameObservedAtMs,
+        ),
+      },
       sourceStatus?.statusText,
       sourceStatus?.lastError,
     ),
@@ -1277,4 +1423,22 @@ function isTelemetryCurrent(
   }
 
   return Math.max(0, nowMs - telemetryUpdatedAtMs) <= staleThresholdMs;
+}
+
+function resolveMostRecentObservedTimestamp(
+  ...timestamps: Array<number | undefined>
+): number | undefined {
+  let latestTimestamp: number | undefined;
+
+  for (const timestamp of timestamps) {
+    if (
+      typeof timestamp === "number" &&
+      Number.isFinite(timestamp) &&
+      (latestTimestamp === undefined || timestamp > latestTimestamp)
+    ) {
+      latestTimestamp = timestamp;
+    }
+  }
+
+  return latestTimestamp;
 }

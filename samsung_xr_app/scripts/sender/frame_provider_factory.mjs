@@ -36,6 +36,13 @@ export function createFrameProvider(config) {
         replayFpsMode: config.replayFpsMode,
         replayTimeScale: config.replayTimeScale,
         replayManifestPath: config.replayManifestPath,
+        jetsonRuntimePythonBin: config.jetsonRuntimePythonBin,
+        jetsonRuntimeAppPath: config.jetsonRuntimeAppPath,
+        jetsonRuntimeConfigPath: config.jetsonRuntimeConfigPath,
+        jetsonRuntimeWorkingDirectory: config.jetsonRuntimeWorkingDirectory,
+        jetsonRuntimeProfile: config.jetsonRuntimeProfile,
+        jetsonPreviewEnabled: config.jetsonPreviewEnabled,
+        jetsonRunPreflightOnStart: config.jetsonRunPreflightOnStart,
       });
       break;
     case "generated":
