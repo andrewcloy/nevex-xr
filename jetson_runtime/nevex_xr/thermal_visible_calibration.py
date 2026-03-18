@@ -26,6 +26,12 @@ DEFAULT_CALIBRATION_MATCH_WINDOW_MS = 150.0
 DEFAULT_CALIBRATION_SAMPLE_INTERVAL_MS = 100
 DEFAULT_CALIBRATION_HISTORY_SIZE = 120
 DEFAULT_VISIBLE_SOURCE_DISCOVERY_INTERVAL_MS = 1000
+DEFAULT_OVERLAP_DIAGNOSTIC_LOOKBACK_MS = 10_000.0
+DEFAULT_OVERLAP_DIAGNOSTIC_MAX_TIME_DELTA_MS = 250.0
+DEFAULT_OVERLAP_DIAGNOSTIC_MIN_PAIR_COUNT = 4
+DEFAULT_OVERLAP_CENTRAL_REGION_MIN_NORMALIZED = 0.20
+DEFAULT_OVERLAP_CENTRAL_REGION_MAX_NORMALIZED = 0.80
+DEFAULT_OVERLAP_EDGE_MARGIN_NORMALIZED = 0.12
 DEFAULT_ORIENTATION_DIAGNOSTIC_LOOKBACK_MS = 12_000.0
 DEFAULT_ORIENTATION_DIAGNOSTIC_MAX_TIME_DELTA_MS = 250.0
 DEFAULT_ORIENTATION_DIAGNOSTIC_MIN_PAIR_COUNT = 4
@@ -358,6 +364,7 @@ class ThermalVisibleCalibrationState:
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
             sample_quality = self._build_sample_quality_summary_locked()
+            overlap_readiness = self._build_overlap_readiness_locked()
             orientation_diagnostic = self._build_orientation_diagnostic_locked()
             return {
                 "serviceSessionId": self.service_session_id,
@@ -388,6 +395,8 @@ class ThermalVisibleCalibrationState:
                 "solveAttemptCount": self.solve_attempt_count,
                 "solveSuccessCount": self.solve_success_count,
                 "sampleQuality": sample_quality,
+                "overlapReadinessState": overlap_readiness.get("state"),
+                "overlapReadiness": overlap_readiness,
                 "orientationDiagnostic": orientation_diagnostic,
                 "recentMatchedSamples": [sample.to_dict() for sample in list(self.matched_samples)[-10:]],
                 "thermalDetectionCount": len(self.thermal_detections),
@@ -854,6 +863,305 @@ class ThermalVisibleCalibrationState:
             ),
         }
 
+    def _build_overlap_readiness_locked(self) -> dict[str, Any]:
+        latest_monotonic_ns_candidates = [
+            detection.monotonic_timestamp_ns
+            for detection in (
+                self.latest_thermal_detection,
+                self.latest_visible_detection,
+            )
+            if detection is not None
+        ]
+        latest_detection_time_delta_ms = (
+            round(
+                abs(
+                    self.latest_thermal_detection.monotonic_timestamp_ns
+                    - self.latest_visible_detection.monotonic_timestamp_ns
+                )
+                / 1_000_000.0,
+                2,
+            )
+            if self.latest_thermal_detection is not None and self.latest_visible_detection is not None
+            else None
+        )
+        max_pair_time_delta_ms = max(
+            self.match_window_ms,
+            DEFAULT_OVERLAP_DIAGNOSTIC_MAX_TIME_DELTA_MS,
+        )
+        default_payload = {
+            "available": False,
+            "state": "overlapUnknown",
+            "score": 0.0,
+            "configuredVisibleEye": self.visible_eye,
+            "lookbackMs": DEFAULT_OVERLAP_DIAGNOSTIC_LOOKBACK_MS,
+            "preferredCentralRegionNormalized": {
+                "xMin": DEFAULT_OVERLAP_CENTRAL_REGION_MIN_NORMALIZED,
+                "xMax": DEFAULT_OVERLAP_CENTRAL_REGION_MAX_NORMALIZED,
+                "yMin": DEFAULT_OVERLAP_CENTRAL_REGION_MIN_NORMALIZED,
+                "yMax": DEFAULT_OVERLAP_CENTRAL_REGION_MAX_NORMALIZED,
+            },
+            "latestDetectionsTimeDeltaMs": latest_detection_time_delta_ms,
+            "latestDetectionsTimeAligned": (
+                latest_detection_time_delta_ms is not None
+                and latest_detection_time_delta_ms <= max_pair_time_delta_ms
+            ),
+            "recentThermalDetectionCount": 0,
+            "recentVisibleDetectionCount": 0,
+            "thermalCentralDetectionCount": 0,
+            "visibleCentralDetectionCount": 0,
+            "thermalEdgeDetectionCount": 0,
+            "visibleEdgeDetectionCount": 0,
+            "timeAlignedPairCount": 0,
+            "sharedCentralPairCount": 0,
+            "averagePairTimeDeltaMs": None,
+            "averageCentralPairTimeDeltaMs": None,
+            "thermalMotionSpanPx": 0.0,
+            "visibleMotionSpanPx": 0.0,
+            "thermalCentralMotionSpanPx": 0.0,
+            "visibleCentralMotionSpanPx": 0.0,
+            "thermalMovingEnough": False,
+            "visibleMovingEnough": False,
+            "sharedCentralMotionReady": False,
+            "latestThermalInsidePreferredCentralRegion": (
+                _is_inside_preferred_central_region(self.latest_thermal_detection)
+                if self.latest_thermal_detection is not None
+                else None
+            ),
+            "latestVisibleInsidePreferredCentralRegion": (
+                _is_inside_preferred_central_region(self.latest_visible_detection)
+                if self.latest_visible_detection is not None
+                else None
+            ),
+            "latestThermalNearEdge": (
+                _is_near_image_edge(self.latest_thermal_detection)
+                if self.latest_thermal_detection is not None
+                else None
+            ),
+            "latestVisibleNearEdge": (
+                _is_near_image_edge(self.latest_visible_detection)
+                if self.latest_visible_detection is not None
+                else None
+            ),
+            "likelyIssue": "insufficient_recent_motion",
+            "note": (
+                "Need recent thermal and visible detections before overlap readiness can "
+                "be assessed."
+            ),
+        }
+        if not latest_monotonic_ns_candidates:
+            return default_payload
+
+        reference_monotonic_ns = max(latest_monotonic_ns_candidates)
+        thermal_candidates = _filter_recent_detections_by_time(
+            self.thermal_detections,
+            reference_monotonic_ns=reference_monotonic_ns,
+            lookback_ms=DEFAULT_OVERLAP_DIAGNOSTIC_LOOKBACK_MS,
+            minimum_confidence=DEFAULT_ORIENTATION_MIN_THERMAL_CONFIDENCE,
+        )
+        visible_candidates = _filter_recent_detections_by_time(
+            self.visible_detections,
+            reference_monotonic_ns=reference_monotonic_ns,
+            lookback_ms=DEFAULT_OVERLAP_DIAGNOSTIC_LOOKBACK_MS,
+            minimum_confidence=DEFAULT_ORIENTATION_MIN_VISIBLE_CONFIDENCE,
+        )
+
+        thermal_region_summary = _build_recent_detection_region_summary(thermal_candidates)
+        visible_region_summary = _build_recent_detection_region_summary(visible_candidates)
+        payload = {
+            **default_payload,
+            "available": bool(thermal_candidates or visible_candidates),
+            "recentThermalDetectionCount": thermal_region_summary["recentDetectionCount"],
+            "recentVisibleDetectionCount": visible_region_summary["recentDetectionCount"],
+            "thermalCentralDetectionCount": thermal_region_summary["centralDetectionCount"],
+            "visibleCentralDetectionCount": visible_region_summary["centralDetectionCount"],
+            "thermalEdgeDetectionCount": thermal_region_summary["edgeDetectionCount"],
+            "visibleEdgeDetectionCount": visible_region_summary["edgeDetectionCount"],
+            "thermalMotionSpanPx": thermal_region_summary["motionSpanPx"],
+            "visibleMotionSpanPx": visible_region_summary["motionSpanPx"],
+            "thermalCentralMotionSpanPx": thermal_region_summary["centralMotionSpanPx"],
+            "visibleCentralMotionSpanPx": visible_region_summary["centralMotionSpanPx"],
+        }
+
+        if not thermal_candidates:
+            payload["likelyIssue"] = "missing_recent_thermal_detection"
+            payload["note"] = (
+                "Visible motion is present, but the thermal sensor is not seeing a recent "
+                "confident hot target."
+            )
+            return payload
+        if not visible_candidates:
+            payload["likelyIssue"] = "missing_recent_visible_detection"
+            payload["note"] = (
+                "Thermal motion is present, but the visible preview is not seeing a recent "
+                "confident moving target."
+            )
+            return payload
+
+        candidate_pairs, _unpaired_thermal_count, _unpaired_visible_count = (
+            _build_orientation_candidate_pairs(
+                thermal_candidates=thermal_candidates,
+                visible_candidates=visible_candidates,
+                max_time_delta_ms=max_pair_time_delta_ms,
+            )
+        )
+        central_pairs = [
+            (thermal_detection, visible_detection, delta_ms)
+            for thermal_detection, visible_detection, delta_ms in candidate_pairs
+            if _is_inside_preferred_central_region(thermal_detection)
+            and _is_inside_preferred_central_region(visible_detection)
+        ]
+        average_pair_time_delta_ms = (
+            round(
+                float(np.mean([delta_ms for _thermal, _visible, delta_ms in candidate_pairs])),
+                2,
+            )
+            if candidate_pairs
+            else None
+        )
+        average_central_pair_time_delta_ms = (
+            round(
+                float(np.mean([delta_ms for _thermal, _visible, delta_ms in central_pairs])),
+                2,
+            )
+            if central_pairs
+            else None
+        )
+        payload["timeAlignedPairCount"] = len(candidate_pairs)
+        payload["sharedCentralPairCount"] = len(central_pairs)
+        payload["averagePairTimeDeltaMs"] = average_pair_time_delta_ms
+        payload["averageCentralPairTimeDeltaMs"] = average_central_pair_time_delta_ms
+
+        thermal_moving_enough = (
+            thermal_region_summary["motionSpanPx"] >= DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX
+        )
+        visible_moving_enough = (
+            visible_region_summary["motionSpanPx"] >= DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX
+        )
+        shared_central_motion_ready = bool(
+            len(central_pairs) >= DEFAULT_OVERLAP_DIAGNOSTIC_MIN_PAIR_COUNT
+            and thermal_region_summary["centralMotionSpanPx"] >= DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX
+            and visible_region_summary["centralMotionSpanPx"] >= DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX
+        )
+        payload["thermalMovingEnough"] = thermal_moving_enough
+        payload["visibleMovingEnough"] = visible_moving_enough
+        payload["sharedCentralMotionReady"] = shared_central_motion_ready
+
+        pair_factor = min(
+            1.0,
+            len(candidate_pairs) / max(DEFAULT_OVERLAP_DIAGNOSTIC_MIN_PAIR_COUNT, 1),
+        )
+        central_pair_factor = min(
+            1.0,
+            len(central_pairs) / max(DEFAULT_OVERLAP_DIAGNOSTIC_MIN_PAIR_COUNT, 1),
+        )
+        thermal_motion_factor = min(
+            1.0,
+            thermal_region_summary["centralMotionSpanPx"]
+            / max(DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX, 1.0),
+        )
+        visible_motion_factor = min(
+            1.0,
+            visible_region_summary["centralMotionSpanPx"]
+            / max(DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX, 1.0),
+        )
+        central_presence_factor = min(
+            1.0,
+            (
+                thermal_region_summary["centralRatio"]
+                + visible_region_summary["centralRatio"]
+            )
+            / 2.0,
+        )
+        time_factor = (
+            max(
+                0.0,
+                1.0
+                - (
+                    (average_pair_time_delta_ms or max_pair_time_delta_ms)
+                    / max(max_pair_time_delta_ms, 1.0)
+                ),
+            )
+            if candidate_pairs
+            else 0.0
+        )
+        edge_penalty_factor = max(
+            0.0,
+            1.0
+            - max(
+                thermal_region_summary["edgeRatio"],
+                visible_region_summary["edgeRatio"],
+            ),
+        )
+        payload["score"] = round(
+            _clamp_confidence(
+                (pair_factor * 0.25)
+                + (central_pair_factor * 0.25)
+                + (thermal_motion_factor * 0.15)
+                + (visible_motion_factor * 0.15)
+                + (central_presence_factor * 0.10)
+                + (time_factor * 0.05)
+                + (edge_penalty_factor * 0.05)
+            ),
+            3,
+        )
+
+        if len(candidate_pairs) < DEFAULT_OVERLAP_DIAGNOSTIC_MIN_PAIR_COUNT:
+            payload["state"] = "overlapWeak"
+            payload["likelyIssue"] = "insufficient_time_aligned_pairs"
+            payload["note"] = (
+                "Both sensors are seeing activity, but not enough detections line up in "
+                "the same time window yet."
+            )
+            return payload
+        if not thermal_moving_enough:
+            payload["state"] = "overlapWeak"
+            payload["likelyIssue"] = "thermal_motion_too_small"
+            payload["note"] = (
+                "The thermal target is being seen, but it is not moving broadly enough "
+                "yet to establish overlap."
+            )
+            return payload
+        if not visible_moving_enough:
+            payload["state"] = "overlapWeak"
+            payload["likelyIssue"] = "visible_motion_too_small"
+            payload["note"] = (
+                "The visible motion track is being seen, but it is not spanning enough of "
+                "the image yet to establish overlap."
+            )
+            return payload
+        if len(central_pairs) < DEFAULT_OVERLAP_DIAGNOSTIC_MIN_PAIR_COUNT:
+            payload["state"] = "overlapWeak"
+            payload["likelyIssue"] = "shared_motion_outside_central_region"
+            payload["note"] = (
+                "Time-aligned motion exists, but not enough of it is happening in the "
+                "preferred central region of both sensors."
+            )
+            return payload
+        if thermal_region_summary["edgeRatio"] >= 0.5:
+            payload["state"] = "overlapWeak"
+            payload["likelyIssue"] = "thermal_target_edge_biased"
+            payload["note"] = (
+                "Recent thermal detections are clustering near the image edges; move the "
+                "warm target through the middle of the thermal view."
+            )
+            return payload
+        if visible_region_summary["edgeRatio"] >= 0.5:
+            payload["state"] = "overlapWeak"
+            payload["likelyIssue"] = "visible_target_edge_biased"
+            payload["note"] = (
+                "Recent visible detections are clustering near the image edges; move the "
+                "warm target through the middle of the visible preview."
+            )
+            return payload
+
+        payload["state"] = "overlapLikely"
+        payload["likelyIssue"] = "shared_central_motion_ready"
+        payload["note"] = (
+            "Both sensors are seeing enough time-aligned motion in the preferred central "
+            "region to make calibration attempts physically plausible."
+        )
+        return payload
+
     def _build_orientation_diagnostic_locked(self) -> dict[str, Any]:
         latest_monotonic_ns_candidates = [
             detection.monotonic_timestamp_ns
@@ -1077,6 +1385,11 @@ class ThermalVisibleCalibrationState:
         self.calibration_state_note = "Accepted samples are present; solver is waiting for a fresh solve cycle."
 
     def _build_waiting_for_motion_note_locked(self) -> str:
+        overlap_readiness = self._build_overlap_readiness_locked()
+        if overlap_readiness.get("state") == "overlapWeak":
+            note = overlap_readiness.get("note")
+            if isinstance(note, str) and note:
+                return note
         if self.latest_visible_detection is None:
             if self.rejected_sample_reason_counts:
                 top_reason, _count = self.rejected_sample_reason_counts.most_common(1)[0]
@@ -1472,6 +1785,7 @@ def build_calibration_health_payload(snapshot: dict[str, Any]) -> dict[str, Any]
         "serviceSessionId": snapshot.get("serviceSessionId"),
         "thermalSourceState": snapshot.get("thermalSourceState"),
         "visibleSourceState": snapshot.get("visibleSourceState"),
+        "overlapReadinessState": snapshot.get("overlapReadinessState"),
         "matchedSampleCount": snapshot.get("matchedSampleCount"),
         "rejectedSampleCount": snapshot.get("rejectedSampleCount"),
         "lastError": snapshot.get("lastError"),
@@ -1507,6 +1821,8 @@ def build_calibration_status_payload(snapshot: dict[str, Any]) -> dict[str, Any]
         "rejectedSampleCount": snapshot.get("rejectedSampleCount"),
         "rejectedSamplesByReason": snapshot.get("rejectedSamplesByReason"),
         "sampleQuality": snapshot.get("sampleQuality"),
+        "overlapReadinessState": snapshot.get("overlapReadinessState"),
+        "overlapReadiness": snapshot.get("overlapReadiness"),
         "solveAttemptCount": snapshot.get("solveAttemptCount"),
         "solveSuccessCount": snapshot.get("solveSuccessCount"),
         "orientationDiagnostic": snapshot.get("orientationDiagnostic"),
@@ -1543,6 +1859,7 @@ def build_calibration_meta_payload(
             "visibleDetection": "continuity_biased_frame_difference_motion_blob_centroid_from_preview_jpeg",
             "pointMatching": "nearest_neighbor_by_monotonic_time_window_with_sample_quality_gating",
             "transformModel": "isotropic_scale_plus_translation_with_sanity_checks",
+            "overlapReadiness": "recent_time_aligned_central_region_motion_heuristic",
             "orientationDiagnostic": "observational_flip_rotation_hypothesis_scoring",
         },
         "qualityGates": {
@@ -1560,6 +1877,20 @@ def build_calibration_meta_payload(
                 "maxResidualRmsePx": DEFAULT_SOLVE_MAX_RESIDUAL_RMSE_PX,
                 "minScale": DEFAULT_SOLVE_MIN_SCALE,
                 "maxScale": DEFAULT_SOLVE_MAX_SCALE,
+            },
+            "overlapReadiness": {
+                "lookbackMs": DEFAULT_OVERLAP_DIAGNOSTIC_LOOKBACK_MS,
+                "maxTimeDeltaMs": DEFAULT_OVERLAP_DIAGNOSTIC_MAX_TIME_DELTA_MS,
+                "minPairCount": DEFAULT_OVERLAP_DIAGNOSTIC_MIN_PAIR_COUNT,
+                "centralRegionNormalized": {
+                    "xMin": DEFAULT_OVERLAP_CENTRAL_REGION_MIN_NORMALIZED,
+                    "xMax": DEFAULT_OVERLAP_CENTRAL_REGION_MAX_NORMALIZED,
+                    "yMin": DEFAULT_OVERLAP_CENTRAL_REGION_MIN_NORMALIZED,
+                    "yMax": DEFAULT_OVERLAP_CENTRAL_REGION_MAX_NORMALIZED,
+                },
+                "edgeMarginNormalized": DEFAULT_OVERLAP_EDGE_MARGIN_NORMALIZED,
+                "minThermalMotionSpanPx": DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX,
+                "minVisibleMotionSpanPx": DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX,
             },
             "orientationDiagnostic": {
                 "lookbackMs": DEFAULT_ORIENTATION_DIAGNOSTIC_LOOKBACK_MS,
@@ -1604,6 +1935,10 @@ def build_calibration_result_payload(snapshot: dict[str, Any]) -> dict[str, Any]
         "matchedSampleCount": snapshot.get("matchedSampleCount"),
         "rejectedSampleCount": snapshot.get("rejectedSampleCount"),
         "sampleQuality": snapshot.get("sampleQuality"),
+        "overlapReadinessState": snapshot.get("overlapReadinessState"),
+        "overlapReadinessSummary": _build_overlap_readiness_summary(
+            snapshot.get("overlapReadiness"),
+        ),
         "orientationDiagnosticSummary": _build_orientation_diagnostic_summary(
             snapshot.get("orientationDiagnostic"),
         ),
@@ -1880,6 +2215,92 @@ def _build_orientation_diagnostic_summary(orientation_diagnostic: Any) -> dict[s
             else None
         ),
     }
+
+
+def _build_overlap_readiness_summary(overlap_readiness: Any) -> dict[str, Any] | None:
+    if not isinstance(overlap_readiness, dict):
+        return None
+    return {
+        "available": overlap_readiness.get("available"),
+        "state": overlap_readiness.get("state"),
+        "score": overlap_readiness.get("score"),
+        "likelyIssue": overlap_readiness.get("likelyIssue"),
+        "note": overlap_readiness.get("note"),
+        "timeAlignedPairCount": overlap_readiness.get("timeAlignedPairCount"),
+        "sharedCentralPairCount": overlap_readiness.get("sharedCentralPairCount"),
+        "thermalMovingEnough": overlap_readiness.get("thermalMovingEnough"),
+        "visibleMovingEnough": overlap_readiness.get("visibleMovingEnough"),
+        "sharedCentralMotionReady": overlap_readiness.get("sharedCentralMotionReady"),
+    }
+
+
+def _build_recent_detection_region_summary(detections: list[Any]) -> dict[str, Any]:
+    recent_detection_count = len(detections)
+    if recent_detection_count == 0:
+        return {
+            "recentDetectionCount": 0,
+            "centralDetectionCount": 0,
+            "edgeDetectionCount": 0,
+            "centralRatio": 0.0,
+            "edgeRatio": 0.0,
+            "motionSpanPx": 0.0,
+            "centralMotionSpanPx": 0.0,
+        }
+
+    central_detections = [
+        detection for detection in detections if _is_inside_preferred_central_region(detection)
+    ]
+    edge_detections = [detection for detection in detections if _is_near_image_edge(detection)]
+    return {
+        "recentDetectionCount": recent_detection_count,
+        "centralDetectionCount": len(central_detections),
+        "edgeDetectionCount": len(edge_detections),
+        "centralRatio": len(central_detections) / float(recent_detection_count),
+        "edgeRatio": len(edge_detections) / float(recent_detection_count),
+        "motionSpanPx": round(_compute_detection_spread_px(detections), 3),
+        "centralMotionSpanPx": round(_compute_detection_spread_px(central_detections), 3),
+    }
+
+
+def _is_inside_preferred_central_region(detection: Any) -> bool:
+    width = max(float(getattr(detection, "image_width", 0)), 1.0)
+    height = max(float(getattr(detection, "image_height", 0)), 1.0)
+    normalized_x = float(getattr(detection, "centroid_x", 0.0)) / width
+    normalized_y = float(getattr(detection, "centroid_y", 0.0)) / height
+    return (
+        DEFAULT_OVERLAP_CENTRAL_REGION_MIN_NORMALIZED
+        <= normalized_x
+        <= DEFAULT_OVERLAP_CENTRAL_REGION_MAX_NORMALIZED
+        and DEFAULT_OVERLAP_CENTRAL_REGION_MIN_NORMALIZED
+        <= normalized_y
+        <= DEFAULT_OVERLAP_CENTRAL_REGION_MAX_NORMALIZED
+    )
+
+
+def _is_near_image_edge(detection: Any) -> bool:
+    width = max(float(getattr(detection, "image_width", 0)), 1.0)
+    height = max(float(getattr(detection, "image_height", 0)), 1.0)
+    normalized_x = float(getattr(detection, "centroid_x", 0.0)) / width
+    normalized_y = float(getattr(detection, "centroid_y", 0.0)) / height
+    return (
+        normalized_x <= DEFAULT_OVERLAP_EDGE_MARGIN_NORMALIZED
+        or normalized_x >= (1.0 - DEFAULT_OVERLAP_EDGE_MARGIN_NORMALIZED)
+        or normalized_y <= DEFAULT_OVERLAP_EDGE_MARGIN_NORMALIZED
+        or normalized_y >= (1.0 - DEFAULT_OVERLAP_EDGE_MARGIN_NORMALIZED)
+    )
+
+
+def _compute_detection_spread_px(detections: list[Any]) -> float:
+    if len(detections) < 2:
+        return 0.0
+    points = np.asarray(
+        [
+            [float(getattr(detection, "centroid_x", 0.0)), float(getattr(detection, "centroid_y", 0.0))]
+            for detection in detections
+        ],
+        dtype=np.float64,
+    )
+    return _compute_point_spread_px(points)
 
 
 def _resolve_best_thermal_component_label(

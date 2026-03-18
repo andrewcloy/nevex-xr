@@ -31,11 +31,11 @@ This service adds a separate thermal-to-visible calibration path for moving hot 
   - Reports the current calibration state and whether a ready result is published.
 - `/status.json`
   - Full live status.
-  - Includes current calibration state, source state, latest detections, accepted/rejected sample counts, rejection reasons, sample spread, the latest solve attempt, and `orientationDiagnostic`.
+  - Includes current calibration state, source state, latest detections, accepted/rejected sample counts, rejection reasons, sample spread, `overlapReadiness`, the latest solve attempt, and `orientationDiagnostic`.
 - `/result.json`
   - Compact result surface for XR/tooling polling.
   - Publishes `offsetX`, `offsetY`, `scale`, `confidence`, and `residualRmsePx` only when the current solve is publishable.
-  - Also includes `resultState`, `resultNote`, `solveValid`, `candidateTransform`, and `orientationDiagnosticSummary`.
+  - Also includes `resultState`, `resultNote`, `solveValid`, `candidateTransform`, `overlapReadinessSummary`, and `orientationDiagnosticSummary`.
 - `/meta.json`
   - Static-ish metadata about sources, detection methods, and quality gates.
 
@@ -78,21 +78,29 @@ This service adds a separate thermal-to-visible calibration path for moving hot 
    The XR app in live mode is the preferred operator path.
    A temporary local debug client also works if you only need to hold the preview publisher up for backend validation.
 5. Wait for `status.json` to move from `waiting_for_visible_source` to `waiting_for_motion`.
-6. Start polling `status.json` or `result.json` once per second so you can watch `orientationDiagnostic` / `orientationDiagnosticSummary`.
+6. Start polling `status.json` or `result.json` once per second so you can watch `overlapReadiness` / `overlapReadinessSummary` first, then `orientationDiagnostic` / `orientationDiagnosticSummary` if overlap looks plausible.
 7. Wave a warm hand or fingertip through the overlapping thermal and visible field of view.
    Use a broad, smooth sweep for about 30 to 60 seconds.
    Try to cross the center and edges of the overlap instead of hovering in one spot.
 8. While waving, watch:
+   - `overlapReadiness.state`
+   - `overlapReadiness.score`
+   - `overlapReadiness.timeAlignedPairCount`
+   - `overlapReadiness.sharedCentralPairCount`
+   - `overlapReadiness.latestThermalInsidePreferredCentralRegion`
+   - `overlapReadiness.latestVisibleInsidePreferredCentralRegion`
+   - `overlapReadiness.latestThermalNearEdge`
+   - `overlapReadiness.latestVisibleNearEdge`
    - `orientationDiagnostic.bestHypothesisId`
    - `orientationDiagnostic.bestVisibleEye`
    - `orientationDiagnostic.dominant`
    - `orientationDiagnostic.likelyIssue`
    - the per-hypothesis `score`, `solveValid`, `positiveScale`, and `residualRmsePx`
-7. Watch `status.json` move through:
+9. Watch `status.json` move through:
    - `waiting_for_motion`
    - `collecting_samples`
    - `result_ready` or `low_confidence`
-9. Poll `result.json` for the current coarse transform.
+10. Poll `result.json` for the current coarse transform.
 
 If the visible source drops away, `visibleSource.state` returns to `waiting_for_preview_publisher`. A previously published coarse result may still remain in `result.json` until a new solve session replaces it.
 
@@ -122,6 +130,60 @@ Current built-in guidance values:
 
 In practice, more movement is better. A small wobble can still leave the service in `collecting_samples` or `low_confidence`.
 
+## Physical Overlap Sanity Pass
+
+Run this before chasing solver tuning or eye/orientation theories:
+
+1. Stabilize the thermal sensor and visible cameras as much as practical.
+2. Activate the normal preview path through `ws://<jetson>:8090/jetson/messages`.
+3. Use a very obvious warm target such as a fingertip or warm hand.
+4. Move slowly and broadly through the most central shared region you believe both sensors can see.
+5. Keep the rest of the scene steady so the visible tracker is not distracted by global motion.
+6. Watch `overlapReadiness` instead of expecting an immediate solve.
+
+What `overlapReadiness` is trying to answer:
+
+- are both sensors seeing recent confident targets at all
+- are thermal and visible detections landing in roughly the same time window
+- is the target moving enough in each image to support calibration
+- are detections staying near the center instead of hugging the edges
+- is there enough shared central-region motion to make solving physically plausible
+
+Key fields:
+
+- `overlapReadiness.state`
+  - `overlapUnknown`: there is not enough recent thermal/visible evidence yet to judge overlap
+  - `overlapWeak`: both sensors may be seeing something, but shared usable motion still looks too weak, too edge-biased, or too poorly aligned in time
+  - `overlapLikely`: recent time-aligned central motion looks strong enough that calibration attempts are physically plausible
+- `overlapReadiness.timeAlignedPairCount`
+  - recent thermal/visible detections that line up in time without needing to be accepted solve samples
+- `overlapReadiness.sharedCentralPairCount`
+  - recent time-aligned detections where both sensors saw the target inside the preferred central region
+- `overlapReadiness.thermalMovingEnough`
+  - whether the recent thermal target span is large enough to be useful
+- `overlapReadiness.visibleMovingEnough`
+  - whether the recent visible target span is large enough to be useful
+- `overlapReadiness.sharedCentralMotionReady`
+  - whether recent time-aligned central motion looks good enough to justify expecting calibration to work
+- `overlapReadiness.latestThermalInsidePreferredCentralRegion`
+  - whether the latest thermal target is in the preferred central region
+- `overlapReadiness.latestVisibleInsidePreferredCentralRegion`
+  - whether the latest visible target is in the preferred central region
+- `overlapReadiness.latestThermalNearEdge`
+  - whether the latest thermal target is too close to an image edge
+- `overlapReadiness.latestVisibleNearEdge`
+  - whether the latest visible target is too close to an image edge
+
+Practical interpretation:
+
+- if `overlapReadiness.state` stays `overlapUnknown`, the service is still not seeing both sides of the motion clearly enough to judge overlap
+- if `overlapReadiness.state` stays `overlapWeak` with `insufficient_time_aligned_pairs`, both sensors may be active but they are not seeing the same target in the same time window often enough
+- if `overlapReadiness.state` stays `overlapWeak` with `shared_motion_outside_central_region`, the target is probably living near edges instead of the shared center
+- if `overlapReadiness.state` stays `overlapWeak` with `thermal_target_edge_biased` or `visible_target_edge_biased`, move the warm target back through the middle before expecting calibration
+- if `overlapReadiness.state` reaches `overlapLikely` but solves still stay poor, then it becomes worth revisiting solve quality or orientation hypotheses
+
+If you cannot get `overlapReadiness.sharedCentralMotionReady` to turn true during a deliberate pass, calibration should usually be deferred until the hardware mounting or placement improves.
+
 ## Orientation Diagnostic
 
 The orientation diagnostic is observational only:
@@ -139,7 +201,7 @@ It scores recent motion under these simple hypotheses:
 
 When both visible-eye histories are available, it also compares the configured eye and the opposite eye assumption.
 
-Use it like this during a live pass:
+Use it like this during a live pass after `overlapReadiness` starts looking plausible:
 
 - activate the preview path through the normal `ws://<jetson>:8090/jetson/messages` client path
 - wait for `waiting_for_motion`
@@ -196,6 +258,14 @@ Important fields:
   - accepted samples used by the current solve path
 - `rejectedSampleCount`
   - candidate matches rejected by quality gating
+- `overlapReadinessState`
+  - compact overlap readiness summary: `overlapUnknown`, `overlapWeak`, or `overlapLikely`
+- `overlapReadiness.timeAlignedPairCount`
+  - whether both sensors are seeing detections in the same recent time window
+- `overlapReadiness.sharedCentralPairCount`
+  - whether the shared motion is actually happening in the preferred central region
+- `overlapReadiness.sharedCentralMotionReady`
+  - whether the physical overlap currently looks good enough to justify calibration attempts
 - `sampleQuality.thermalSpreadPx`
   - how much the accepted thermal centroid set spans
 - `sampleQuality.visibleSpreadPx`
@@ -228,6 +298,7 @@ Interpretation:
 - `result_ready` with positive scale and moderate residual can be used as a coarse initializer.
 - `low_confidence` means treat the result as suspect; do not trust it as a final alignment.
 - `ok: false` in `result.json` means no publishable transform is currently available.
+- `overlapWeak` or `overlapUnknown` usually means fix physical overlap, mounting, or motion placement before chasing solver details.
 - `dominant: true` with a non-`as_is` best hypothesis is a strong hint that the current physical orientation assumption is wrong.
 - `dominant: true` with the opposite `bestVisibleEye` is a strong hint that the wrong visible-eye pairing assumption is being used.
 - low scores across every hypothesis usually mean the backend is still correctly refusing weak data, and the hardware overlap/motion/timing problem should be fixed first.
