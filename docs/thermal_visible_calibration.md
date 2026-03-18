@@ -36,6 +36,7 @@ This service adds a separate thermal-to-visible calibration path for moving hot 
   - Compact result surface for XR/tooling polling.
   - Publishes `offsetX`, `offsetY`, `scale`, `confidence`, and `residualRmsePx` only when the current solve is publishable.
   - Also includes `resultState`, `resultNote`, `solveValid`, `candidateTransform`, `overlapReadinessSummary`, and `orientationDiagnosticSummary`.
+  - `overlapReadinessSummary` is the easiest compact surface for setup work: it includes `state`, `physicallyViable`, `blockingFactors`, and `recommendedAction`.
 - `/meta.json`
   - Static-ish metadata about sources, detection methods, and quality gates.
 
@@ -84,9 +85,15 @@ This service adds a separate thermal-to-visible calibration path for moving hot 
    Try to cross the center and edges of the overlap instead of hovering in one spot.
 8. While waving, watch:
    - `overlapReadiness.state`
+   - `overlapReadiness.physicallyViable`
+   - `overlapReadiness.blockingFactors`
+   - `overlapReadiness.recommendedAction`
    - `overlapReadiness.score`
    - `overlapReadiness.timeAlignedPairCount`
    - `overlapReadiness.sharedCentralPairCount`
+   - `overlapReadiness.checks.visibleMotionEdgeBiased`
+   - `overlapReadiness.checks.hasTimeAlignedPairs`
+   - `overlapReadiness.checks.hasSharedCentralPairs`
    - `overlapReadiness.latestThermalInsidePreferredCentralRegion`
    - `overlapReadiness.latestVisibleInsidePreferredCentralRegion`
    - `overlapReadiness.latestThermalNearEdge`
@@ -140,6 +147,7 @@ Run this before chasing solver tuning or eye/orientation theories:
 4. Move slowly and broadly through the most central shared region you believe both sensors can see.
 5. Keep the rest of the scene steady so the visible tracker is not distracted by global motion.
 6. Watch `overlapReadiness` instead of expecting an immediate solve.
+7. Do not expect a solve until `overlapReadiness.state` reaches `overlapLikely` and `overlapReadiness.physicallyViable` is `true`.
 
 What `overlapReadiness` is trying to answer:
 
@@ -155,6 +163,12 @@ Key fields:
   - `overlapUnknown`: there is not enough recent thermal/visible evidence yet to judge overlap
   - `overlapWeak`: both sensors may be seeing something, but shared usable motion still looks too weak, too edge-biased, or too poorly aligned in time
   - `overlapLikely`: recent time-aligned central motion looks strong enough that calibration attempts are physically plausible
+- `overlapReadiness.physicallyViable`
+  - compact yes/no answer for whether calibration attempts are worth expecting yet
+- `overlapReadiness.blockingFactors`
+  - compact list of what is still missing, such as `thermal_motion_too_small`, `visible_target_edge_biased`, `no_time_aligned_pairs`, or `no_shared_central_motion`
+- `overlapReadiness.recommendedAction`
+  - one short operator-facing next step based on the strongest current blocker
 - `overlapReadiness.timeAlignedPairCount`
   - recent thermal/visible detections that line up in time without needing to be accepted solve samples
 - `overlapReadiness.sharedCentralPairCount`
@@ -163,6 +177,12 @@ Key fields:
   - whether the recent thermal target span is large enough to be useful
 - `overlapReadiness.visibleMovingEnough`
   - whether the recent visible target span is large enough to be useful
+- `overlapReadiness.checks.visibleMotionEdgeBiased`
+  - whether visible motion is clustering near the image edges instead of the middle
+- `overlapReadiness.checks.hasTimeAlignedPairs`
+  - whether any recent thermal and visible detections line up in time at all
+- `overlapReadiness.checks.hasSharedCentralPairs`
+  - whether any recent time-aligned detections are shared in the preferred central region at all
 - `overlapReadiness.sharedCentralMotionReady`
   - whether recent time-aligned central motion looks good enough to justify expecting calibration to work
 - `overlapReadiness.latestThermalInsidePreferredCentralRegion`
@@ -177,12 +197,18 @@ Key fields:
 Practical interpretation:
 
 - if `overlapReadiness.state` stays `overlapUnknown`, the service is still not seeing both sides of the motion clearly enough to judge overlap
+- if `overlapReadiness.physicallyViable` stays `false`, do not expect a solve yet even if some detections are present
+- if `overlapReadiness.blockingFactors` includes `visible_target_edge_biased`, physical overlap is probably poor because visible motion is hugging the edges instead of the middle
+- if `overlapReadiness.blockingFactors` includes `thermal_motion_too_small`, the warm target motion is not usable yet even if the thermal detector sees it
+- if `overlapReadiness.blockingFactors` includes `no_time_aligned_pairs`, both sensors may be seeing activity but not the same target in the same time window
+- if `overlapReadiness.blockingFactors` includes `no_shared_central_motion`, there is still no recent shared central motion at all
 - if `overlapReadiness.state` stays `overlapWeak` with `insufficient_time_aligned_pairs`, both sensors may be active but they are not seeing the same target in the same time window often enough
 - if `overlapReadiness.state` stays `overlapWeak` with `shared_motion_outside_central_region`, the target is probably living near edges instead of the shared center
 - if `overlapReadiness.state` stays `overlapWeak` with `thermal_target_edge_biased` or `visible_target_edge_biased`, move the warm target back through the middle before expecting calibration
 - if `overlapReadiness.state` reaches `overlapLikely` but solves still stay poor, then it becomes worth revisiting solve quality or orientation hypotheses
 
 If you cannot get `overlapReadiness.sharedCentralMotionReady` to turn true during a deliberate pass, calibration should usually be deferred until the hardware mounting or placement improves.
+If you cannot get `overlapReadiness.physicallyViable` to turn true, calibration should still be considered physically deferred.
 
 ## Orientation Diagnostic
 
@@ -260,10 +286,18 @@ Important fields:
   - candidate matches rejected by quality gating
 - `overlapReadinessState`
   - compact overlap readiness summary: `overlapUnknown`, `overlapWeak`, or `overlapLikely`
+- `overlapReadiness.physicallyViable`
+  - compact answer to whether calibration is physically viable yet
+- `overlapReadiness.blockingFactors`
+  - the clearest compact list of what is still missing during physical setup work
+- `overlapReadiness.recommendedAction`
+  - the most useful next physical setup action to try
 - `overlapReadiness.timeAlignedPairCount`
   - whether both sensors are seeing detections in the same recent time window
 - `overlapReadiness.sharedCentralPairCount`
   - whether the shared motion is actually happening in the preferred central region
+- `overlapReadiness.checks.visibleMotionEdgeBiased`
+  - whether visible detections are staying near the edges, which usually means physical overlap is poor
 - `overlapReadiness.sharedCentralMotionReady`
   - whether the physical overlap currently looks good enough to justify calibration attempts
 - `sampleQuality.thermalSpreadPx`
@@ -299,6 +333,7 @@ Interpretation:
 - `low_confidence` means treat the result as suspect; do not trust it as a final alignment.
 - `ok: false` in `result.json` means no publishable transform is currently available.
 - `overlapWeak` or `overlapUnknown` usually means fix physical overlap, mounting, or motion placement before chasing solver details.
+- `overlapReadiness.physicallyViable: false` means calibration should still be treated as a setup problem, not a solve-quality problem.
 - `dominant: true` with a non-`as_is` best hypothesis is a strong hint that the current physical orientation assumption is wrong.
 - `dominant: true` with the opposite `bestVisibleEye` is a strong hint that the wrong visible-eye pairing assumption is being used.
 - low scores across every hypothesis usually mean the backend is still correctly refusing weak data, and the hardware overlap/motion/timing problem should be fixed first.

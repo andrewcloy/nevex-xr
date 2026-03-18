@@ -892,6 +892,7 @@ class ThermalVisibleCalibrationState:
             "available": False,
             "state": "overlapUnknown",
             "score": 0.0,
+            "physicallyViable": False,
             "configuredVisibleEye": self.visible_eye,
             "lookbackMs": DEFAULT_OVERLAP_DIAGNOSTIC_LOOKBACK_MS,
             "preferredCentralRegionNormalized": {
@@ -942,6 +943,23 @@ class ThermalVisibleCalibrationState:
                 if self.latest_visible_detection is not None
                 else None
             ),
+            "blockingFactors": [],
+            "recommendedAction": (
+                "Stabilize the mounts and move one obvious warm target through the middle "
+                "of both views before expecting calibration."
+            ),
+            "checks": {
+                "thermalTargetSeenRecently": False,
+                "visibleTargetSeenRecently": False,
+                "bothSensorsSeeingTargetsRecently": False,
+                "thermalTargetMovingEnough": False,
+                "visibleTargetMovingEnough": False,
+                "thermalTargetEdgeBiased": False,
+                "visibleMotionEdgeBiased": False,
+                "hasTimeAlignedPairs": False,
+                "hasSharedCentralPairs": False,
+                "calibrationPhysicallyViable": False,
+            },
             "likelyIssue": "insufficient_recent_motion",
             "note": (
                 "Need recent thermal and visible detections before overlap readiness can "
@@ -967,6 +985,17 @@ class ThermalVisibleCalibrationState:
 
         thermal_region_summary = _build_recent_detection_region_summary(thermal_candidates)
         visible_region_summary = _build_recent_detection_region_summary(visible_candidates)
+        thermal_seen_recently = bool(thermal_candidates)
+        visible_seen_recently = bool(visible_candidates)
+        both_sensors_seeing_targets_recently = (
+            thermal_seen_recently and visible_seen_recently
+        )
+        thermal_edge_biased = bool(
+            thermal_seen_recently and thermal_region_summary["edgeRatio"] >= 0.5
+        )
+        visible_edge_biased = bool(
+            visible_seen_recently and visible_region_summary["edgeRatio"] >= 0.5
+        )
         payload = {
             **default_payload,
             "available": bool(thermal_candidates or visible_candidates),
@@ -980,71 +1009,80 @@ class ThermalVisibleCalibrationState:
             "visibleMotionSpanPx": visible_region_summary["motionSpanPx"],
             "thermalCentralMotionSpanPx": thermal_region_summary["centralMotionSpanPx"],
             "visibleCentralMotionSpanPx": visible_region_summary["centralMotionSpanPx"],
+            "checks": {
+                **default_payload["checks"],
+                "thermalTargetSeenRecently": thermal_seen_recently,
+                "visibleTargetSeenRecently": visible_seen_recently,
+                "bothSensorsSeeingTargetsRecently": both_sensors_seeing_targets_recently,
+                "thermalTargetEdgeBiased": thermal_edge_biased,
+                "visibleMotionEdgeBiased": visible_edge_biased,
+            },
         }
 
-        if not thermal_candidates:
-            payload["likelyIssue"] = "missing_recent_thermal_detection"
-            payload["note"] = (
-                "Visible motion is present, but the thermal sensor is not seeing a recent "
-                "confident hot target."
-            )
-            return payload
-        if not visible_candidates:
-            payload["likelyIssue"] = "missing_recent_visible_detection"
-            payload["note"] = (
-                "Thermal motion is present, but the visible preview is not seeing a recent "
-                "confident moving target."
-            )
-            return payload
-
-        candidate_pairs, _unpaired_thermal_count, _unpaired_visible_count = (
-            _build_orientation_candidate_pairs(
-                thermal_candidates=thermal_candidates,
-                visible_candidates=visible_candidates,
-                max_time_delta_ms=max_pair_time_delta_ms,
-            )
-        )
-        central_pairs = [
-            (thermal_detection, visible_detection, delta_ms)
-            for thermal_detection, visible_detection, delta_ms in candidate_pairs
-            if _is_inside_preferred_central_region(thermal_detection)
-            and _is_inside_preferred_central_region(visible_detection)
-        ]
-        average_pair_time_delta_ms = (
-            round(
-                float(np.mean([delta_ms for _thermal, _visible, delta_ms in candidate_pairs])),
-                2,
-            )
-            if candidate_pairs
-            else None
-        )
-        average_central_pair_time_delta_ms = (
-            round(
-                float(np.mean([delta_ms for _thermal, _visible, delta_ms in central_pairs])),
-                2,
-            )
-            if central_pairs
-            else None
-        )
-        payload["timeAlignedPairCount"] = len(candidate_pairs)
-        payload["sharedCentralPairCount"] = len(central_pairs)
-        payload["averagePairTimeDeltaMs"] = average_pair_time_delta_ms
-        payload["averageCentralPairTimeDeltaMs"] = average_central_pair_time_delta_ms
-
+        candidate_pairs: list[tuple[ThermalTargetDetection, VisibleTargetDetection, float]] = []
+        central_pairs: list[tuple[ThermalTargetDetection, VisibleTargetDetection, float]] = []
+        average_pair_time_delta_ms: float | None = None
+        average_central_pair_time_delta_ms: float | None = None
         thermal_moving_enough = (
             thermal_region_summary["motionSpanPx"] >= DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX
         )
         visible_moving_enough = (
             visible_region_summary["motionSpanPx"] >= DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX
         )
-        shared_central_motion_ready = bool(
-            len(central_pairs) >= DEFAULT_OVERLAP_DIAGNOSTIC_MIN_PAIR_COUNT
-            and thermal_region_summary["centralMotionSpanPx"] >= DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX
-            and visible_region_summary["centralMotionSpanPx"] >= DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX
-        )
+        shared_central_motion_ready = False
+        if both_sensors_seeing_targets_recently:
+            candidate_pairs, _unpaired_thermal_count, _unpaired_visible_count = (
+                _build_orientation_candidate_pairs(
+                    thermal_candidates=thermal_candidates,
+                    visible_candidates=visible_candidates,
+                    max_time_delta_ms=max_pair_time_delta_ms,
+                )
+            )
+            central_pairs = [
+                (thermal_detection, visible_detection, delta_ms)
+                for thermal_detection, visible_detection, delta_ms in candidate_pairs
+                if _is_inside_preferred_central_region(thermal_detection)
+                and _is_inside_preferred_central_region(visible_detection)
+            ]
+            average_pair_time_delta_ms = (
+                round(
+                    float(np.mean([delta_ms for _thermal, _visible, delta_ms in candidate_pairs])),
+                    2,
+                )
+                if candidate_pairs
+                else None
+            )
+            average_central_pair_time_delta_ms = (
+                round(
+                    float(np.mean([delta_ms for _thermal, _visible, delta_ms in central_pairs])),
+                    2,
+                )
+                if central_pairs
+                else None
+            )
+            shared_central_motion_ready = bool(
+                len(central_pairs) >= DEFAULT_OVERLAP_DIAGNOSTIC_MIN_PAIR_COUNT
+                and thermal_region_summary["centralMotionSpanPx"] >= DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX
+                and visible_region_summary["centralMotionSpanPx"] >= DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX
+                and not thermal_edge_biased
+                and not visible_edge_biased
+            )
+
+        payload["timeAlignedPairCount"] = len(candidate_pairs)
+        payload["sharedCentralPairCount"] = len(central_pairs)
+        payload["averagePairTimeDeltaMs"] = average_pair_time_delta_ms
+        payload["averageCentralPairTimeDeltaMs"] = average_central_pair_time_delta_ms
         payload["thermalMovingEnough"] = thermal_moving_enough
         payload["visibleMovingEnough"] = visible_moving_enough
         payload["sharedCentralMotionReady"] = shared_central_motion_ready
+        payload["checks"].update(
+            {
+                "thermalTargetMovingEnough": thermal_moving_enough,
+                "visibleTargetMovingEnough": visible_moving_enough,
+                "hasTimeAlignedPairs": bool(candidate_pairs),
+                "hasSharedCentralPairs": bool(central_pairs),
+            }
+        )
 
         pair_factor = min(
             1.0,
@@ -1104,61 +1142,40 @@ class ThermalVisibleCalibrationState:
             ),
             3,
         )
-
-        if len(candidate_pairs) < DEFAULT_OVERLAP_DIAGNOSTIC_MIN_PAIR_COUNT:
-            payload["state"] = "overlapWeak"
-            payload["likelyIssue"] = "insufficient_time_aligned_pairs"
-            payload["note"] = (
-                "Both sensors are seeing activity, but not enough detections line up in "
-                "the same time window yet."
+        blocking_factors = _build_overlap_blocking_factors(
+            thermal_seen_recently=thermal_seen_recently,
+            visible_seen_recently=visible_seen_recently,
+            thermal_moving_enough=thermal_moving_enough,
+            visible_moving_enough=visible_moving_enough,
+            thermal_edge_biased=thermal_edge_biased,
+            visible_edge_biased=visible_edge_biased,
+            time_aligned_pair_count=len(candidate_pairs),
+            shared_central_pair_count=len(central_pairs),
+        )
+        physically_viable = bool(shared_central_motion_ready and not blocking_factors)
+        payload["physicallyViable"] = physically_viable
+        payload["checks"]["calibrationPhysicallyViable"] = physically_viable
+        payload["blockingFactors"] = blocking_factors
+        payload["state"] = (
+            "overlapLikely"
+            if physically_viable
+            else (
+                "overlapWeak"
+                if both_sensors_seeing_targets_recently
+                else "overlapUnknown"
             )
-            return payload
-        if not thermal_moving_enough:
-            payload["state"] = "overlapWeak"
-            payload["likelyIssue"] = "thermal_motion_too_small"
-            payload["note"] = (
-                "The thermal target is being seen, but it is not moving broadly enough "
-                "yet to establish overlap."
-            )
-            return payload
-        if not visible_moving_enough:
-            payload["state"] = "overlapWeak"
-            payload["likelyIssue"] = "visible_motion_too_small"
-            payload["note"] = (
-                "The visible motion track is being seen, but it is not spanning enough of "
-                "the image yet to establish overlap."
-            )
-            return payload
-        if len(central_pairs) < DEFAULT_OVERLAP_DIAGNOSTIC_MIN_PAIR_COUNT:
-            payload["state"] = "overlapWeak"
-            payload["likelyIssue"] = "shared_motion_outside_central_region"
-            payload["note"] = (
-                "Time-aligned motion exists, but not enough of it is happening in the "
-                "preferred central region of both sensors."
-            )
-            return payload
-        if thermal_region_summary["edgeRatio"] >= 0.5:
-            payload["state"] = "overlapWeak"
-            payload["likelyIssue"] = "thermal_target_edge_biased"
-            payload["note"] = (
-                "Recent thermal detections are clustering near the image edges; move the "
-                "warm target through the middle of the thermal view."
-            )
-            return payload
-        if visible_region_summary["edgeRatio"] >= 0.5:
-            payload["state"] = "overlapWeak"
-            payload["likelyIssue"] = "visible_target_edge_biased"
-            payload["note"] = (
-                "Recent visible detections are clustering near the image edges; move the "
-                "warm target through the middle of the visible preview."
-            )
-            return payload
-
-        payload["state"] = "overlapLikely"
-        payload["likelyIssue"] = "shared_central_motion_ready"
-        payload["note"] = (
-            "Both sensors are seeing enough time-aligned motion in the preferred central "
-            "region to make calibration attempts physically plausible."
+        )
+        payload["likelyIssue"] = _choose_primary_overlap_issue(
+            blocking_factors,
+            fallback_issue="shared_central_motion_ready" if physically_viable else "insufficient_recent_motion",
+        )
+        payload["note"] = _build_overlap_readiness_note(
+            physically_viable=physically_viable,
+            blocking_factors=blocking_factors,
+        )
+        payload["recommendedAction"] = _build_overlap_recommended_action(
+            physically_viable=physically_viable,
+            blocking_factors=blocking_factors,
         )
         return payload
 
@@ -1775,6 +1792,7 @@ def detect_visible_target_from_preview_frame(
 def build_calibration_health_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
     transform = snapshot.get("latestTransformEstimate")
     ready = bool(transform and transform.get("result_state") == "result_ready")
+    overlap_readiness = snapshot.get("overlapReadiness") or {}
     return {
         "ok": snapshot.get("lastError") is None,
         "ready": ready,
@@ -1786,6 +1804,7 @@ def build_calibration_health_payload(snapshot: dict[str, Any]) -> dict[str, Any]
         "thermalSourceState": snapshot.get("thermalSourceState"),
         "visibleSourceState": snapshot.get("visibleSourceState"),
         "overlapReadinessState": snapshot.get("overlapReadinessState"),
+        "overlapPhysicallyViable": overlap_readiness.get("physicallyViable"),
         "matchedSampleCount": snapshot.get("matchedSampleCount"),
         "rejectedSampleCount": snapshot.get("rejectedSampleCount"),
         "lastError": snapshot.get("lastError"),
@@ -2224,14 +2243,185 @@ def _build_overlap_readiness_summary(overlap_readiness: Any) -> dict[str, Any] |
         "available": overlap_readiness.get("available"),
         "state": overlap_readiness.get("state"),
         "score": overlap_readiness.get("score"),
+        "physicallyViable": overlap_readiness.get("physicallyViable"),
         "likelyIssue": overlap_readiness.get("likelyIssue"),
         "note": overlap_readiness.get("note"),
+        "blockingFactors": overlap_readiness.get("blockingFactors"),
+        "recommendedAction": overlap_readiness.get("recommendedAction"),
         "timeAlignedPairCount": overlap_readiness.get("timeAlignedPairCount"),
         "sharedCentralPairCount": overlap_readiness.get("sharedCentralPairCount"),
         "thermalMovingEnough": overlap_readiness.get("thermalMovingEnough"),
         "visibleMovingEnough": overlap_readiness.get("visibleMovingEnough"),
+        "visibleMotionEdgeBiased": (
+            overlap_readiness.get("checks", {}) or {}
+        ).get("visibleMotionEdgeBiased"),
         "sharedCentralMotionReady": overlap_readiness.get("sharedCentralMotionReady"),
     }
+
+
+def _build_overlap_blocking_factors(
+    *,
+    thermal_seen_recently: bool,
+    visible_seen_recently: bool,
+    thermal_moving_enough: bool,
+    visible_moving_enough: bool,
+    thermal_edge_biased: bool,
+    visible_edge_biased: bool,
+    time_aligned_pair_count: int,
+    shared_central_pair_count: int,
+) -> list[str]:
+    blocking_factors: list[str] = []
+    if not thermal_seen_recently:
+        blocking_factors.append("missing_recent_thermal_detection")
+    if not visible_seen_recently:
+        blocking_factors.append("missing_recent_visible_detection")
+    if thermal_seen_recently and not thermal_moving_enough:
+        blocking_factors.append("thermal_motion_too_small")
+    if visible_seen_recently and not visible_moving_enough:
+        blocking_factors.append("visible_motion_too_small")
+    if thermal_edge_biased:
+        blocking_factors.append("thermal_target_edge_biased")
+    if visible_edge_biased:
+        blocking_factors.append("visible_target_edge_biased")
+    if thermal_seen_recently and visible_seen_recently:
+        if time_aligned_pair_count <= 0:
+            blocking_factors.append("no_time_aligned_pairs")
+        elif time_aligned_pair_count < DEFAULT_OVERLAP_DIAGNOSTIC_MIN_PAIR_COUNT:
+            blocking_factors.append("insufficient_time_aligned_pairs")
+        if shared_central_pair_count <= 0:
+            blocking_factors.append("no_shared_central_motion")
+        elif shared_central_pair_count < DEFAULT_OVERLAP_DIAGNOSTIC_MIN_PAIR_COUNT:
+            blocking_factors.append("insufficient_shared_central_motion")
+    return blocking_factors
+
+
+def _choose_primary_overlap_issue(
+    blocking_factors: list[str],
+    *,
+    fallback_issue: str,
+) -> str:
+    priority_to_issue = (
+        ("missing_recent_thermal_detection", "missing_recent_thermal_detection"),
+        ("missing_recent_visible_detection", "missing_recent_visible_detection"),
+        ("visible_target_edge_biased", "visible_target_edge_biased"),
+        ("thermal_target_edge_biased", "thermal_target_edge_biased"),
+        ("thermal_motion_too_small", "thermal_motion_too_small"),
+        ("visible_motion_too_small", "visible_motion_too_small"),
+        ("no_time_aligned_pairs", "insufficient_time_aligned_pairs"),
+        ("insufficient_time_aligned_pairs", "insufficient_time_aligned_pairs"),
+        ("no_shared_central_motion", "shared_motion_outside_central_region"),
+        ("insufficient_shared_central_motion", "shared_motion_outside_central_region"),
+    )
+    for blocking_factor, issue in priority_to_issue:
+        if blocking_factor in blocking_factors:
+            return issue
+    return fallback_issue
+
+
+def _build_overlap_readiness_note(
+    *,
+    physically_viable: bool,
+    blocking_factors: list[str],
+) -> str:
+    if physically_viable:
+        return (
+            "Both sensors are seeing enough time-aligned central motion to make "
+            "calibration attempts physically plausible."
+        )
+    if not blocking_factors:
+        return (
+            "Need recent thermal and visible detections before overlap readiness can "
+            "be assessed."
+        )
+    fragments = [
+        _format_overlap_blocking_factor(blocking_factor)
+        for blocking_factor in blocking_factors[:3]
+    ]
+    return "Calibration is not physically viable yet: " + "; ".join(fragments) + "."
+
+
+def _build_overlap_recommended_action(
+    *,
+    physically_viable: bool,
+    blocking_factors: list[str],
+) -> str:
+    if physically_viable:
+        return "Overlap looks plausible. If solves remain poor, revisit calibration motion quality next."
+    priority_actions = {
+        "missing_recent_thermal_detection": (
+            "Use a warmer target or move it closer to the thermal sensor until the thermal "
+            "detector sees steady motion."
+        ),
+        "missing_recent_visible_detection": (
+            "Keep the scene steady and move one warm target through the middle of the visible "
+            "preview until the visible detector sees it consistently."
+        ),
+        "visible_target_edge_biased": (
+            "Reposition the setup or move the target through the middle of the visible view; "
+            "edge-only visible motion usually means physical overlap is poor."
+        ),
+        "thermal_target_edge_biased": (
+            "Move the warm target through the middle of the thermal view or adjust the thermal "
+            "sensor aim."
+        ),
+        "thermal_motion_too_small": (
+            "Move the warm target more slowly and broadly through the thermal view; the current "
+            "thermal motion span is too small."
+        ),
+        "visible_motion_too_small": (
+            "Move the warm target more slowly and broadly through the visible view; the current "
+            "visible motion span is too small."
+        ),
+        "no_time_aligned_pairs": (
+            "Stabilize the mounts and keep one warm target visible to both sensors at the same "
+            "time; no recent detections line up in time yet."
+        ),
+        "insufficient_time_aligned_pairs": (
+            "Keep one warm target visible to both sensors longer and reduce unrelated motion so "
+            "more detections line up in time."
+        ),
+        "no_shared_central_motion": (
+            "Bring the target back through the central shared region of both views before "
+            "expecting calibration."
+        ),
+        "insufficient_shared_central_motion": (
+            "Spend more time moving the warm target through the central shared region of both "
+            "views."
+        ),
+    }
+    for blocking_factor in (
+        "missing_recent_thermal_detection",
+        "missing_recent_visible_detection",
+        "visible_target_edge_biased",
+        "thermal_target_edge_biased",
+        "thermal_motion_too_small",
+        "visible_motion_too_small",
+        "no_time_aligned_pairs",
+        "insufficient_time_aligned_pairs",
+        "no_shared_central_motion",
+        "insufficient_shared_central_motion",
+    ):
+        if blocking_factor in blocking_factors:
+            return priority_actions[blocking_factor]
+    return (
+        "Stabilize the mounts and move one obvious warm target slowly through the middle of "
+        "both views before expecting calibration."
+    )
+
+
+def _format_overlap_blocking_factor(blocking_factor: str) -> str:
+    return {
+        "missing_recent_thermal_detection": "the thermal sensor is not seeing a recent confident hot target",
+        "missing_recent_visible_detection": "the visible preview is not seeing a recent confident moving target",
+        "thermal_motion_too_small": "thermal motion span is still too small",
+        "visible_motion_too_small": "visible motion span is still too small",
+        "thermal_target_edge_biased": "thermal detections are clustering near the image edges",
+        "visible_target_edge_biased": "visible motion is clustering near the image edges",
+        "no_time_aligned_pairs": "no recent thermal and visible detections line up in time",
+        "insufficient_time_aligned_pairs": "too few recent thermal and visible detections line up in time",
+        "no_shared_central_motion": "no recent time-aligned detections are shared in the preferred central region",
+        "insufficient_shared_central_motion": "too few recent time-aligned detections are shared in the preferred central region",
+    }.get(blocking_factor, blocking_factor.replace("_", " "))
 
 
 def _build_recent_detection_region_summary(detections: list[Any]) -> dict[str, Any]:
