@@ -67,6 +67,7 @@ This service adds a separate thermal-to-visible calibration path for moving hot 
    `tracking` means the preview source is live but there are no matched detections yet.
    `collecting_matches` means detections are being paired but the solver has fewer than the required samples.
    `ready` means `result.json` contains `offsetX`, `offsetY`, `scale`, `confidence`, `residualRmsePx`, and `matchedSampleCount`.
+   If the visible source drops away, `visibleSource.state` returns to `waiting_for_preview_publisher` even if `result.json` still retains the last solved transform.
 
 ## Runtime Notes
 

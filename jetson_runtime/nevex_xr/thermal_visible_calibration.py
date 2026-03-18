@@ -765,12 +765,12 @@ def build_calibration_result_payload(snapshot: dict[str, Any]) -> dict[str, Any]
 def _resolve_calibration_health_state(snapshot: dict[str, Any]) -> str:
     if snapshot.get("lastError") is not None:
         return "error"
-    if snapshot.get("latestTransformEstimate") is not None:
-        return "ready"
     if snapshot.get("visibleSourceState") != "live":
         return "waiting_for_visible_source"
     if snapshot.get("thermalSourceState") != "live":
         return "waiting_for_thermal_source"
+    if snapshot.get("latestTransformEstimate") is not None:
+        return "ready"
     if snapshot.get("matchedSampleCount", 0) > 0:
         return "collecting_matches"
     return "tracking"
