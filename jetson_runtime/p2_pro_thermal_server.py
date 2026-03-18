@@ -477,6 +477,15 @@ def build_meta_payload(
     palette: str,
 ) -> dict:
     camera_runtime_state = service_state["cameraRuntimeState"]
+    source_payload = build_source_payload(
+        frame,
+        camera_runtime_state=camera_runtime_state,
+        palette=palette,
+    )
+    geometry_payload = build_geometry_payload(
+        frame,
+        camera_runtime_state=camera_runtime_state,
+    )
     return {
         "ok": True,
         "serviceSessionId": health["serviceSessionId"],
@@ -491,14 +500,12 @@ def build_meta_payload(
             "thermalRawBin": "/thermal_raw/latest.bin",
             "mjpegStream": f"/stream.mjpeg?palette={palette}",
         },
-        "source": build_source_payload(
-            frame,
-            camera_runtime_state=camera_runtime_state,
-            palette=palette,
-        ),
-        "geometry": build_geometry_payload(
-            frame,
-            camera_runtime_state=camera_runtime_state,
+        "source": source_payload,
+        "geometry": geometry_payload,
+        "registration": build_registration_payload(
+            service_session_id=health["serviceSessionId"],
+            source_payload=source_payload,
+            geometry_payload=geometry_payload,
         ),
         "thermalDisplay": {
             "width": frame.metadata.display_width,
@@ -593,6 +600,15 @@ def build_status_payload(
     palette: str,
 ) -> dict:
     camera_runtime_state = service_state["cameraRuntimeState"]
+    source_payload = build_source_payload(
+        frame,
+        camera_runtime_state=camera_runtime_state,
+        palette=palette,
+    )
+    geometry_payload = build_geometry_payload(
+        frame,
+        camera_runtime_state=camera_runtime_state,
+    )
     return {
         "ok": health["state"] in {"connected", "streaming"},
         "serviceSessionId": health["serviceSessionId"],
@@ -610,14 +626,12 @@ def build_status_payload(
             "captureOpen": health["captureOpen"],
             "lastErrorText": health["lastErrorText"],
         },
-        "source": build_source_payload(
-            frame,
-            camera_runtime_state=camera_runtime_state,
-            palette=palette,
-        ),
-        "geometry": build_geometry_payload(
-            frame,
-            camera_runtime_state=camera_runtime_state,
+        "source": source_payload,
+        "geometry": geometry_payload,
+        "registration": build_registration_payload(
+            service_session_id=health["serviceSessionId"],
+            source_payload=source_payload,
+            geometry_payload=geometry_payload,
         ),
         "frame": {
             "frameIndex": frame.metadata.frame_index if frame else None,
@@ -698,6 +712,33 @@ def build_geometry_payload(
                 "mirror, flip, or rotation correction."
             ),
         },
+    }
+
+
+def build_registration_payload(
+    *,
+    service_session_id: str,
+    source_payload: dict[str, Any],
+    geometry_payload: dict[str, Any],
+) -> dict[str, Any]:
+    split_structure = geometry_payload.get("splitStructure") or {}
+    orientation = geometry_payload.get("orientation") or {}
+    return {
+        "serviceSessionId": service_session_id,
+        "primaryTimingField": "frame.monotonicTimestampNs",
+        "restartBoundaryField": "serviceSessionId",
+        "frameIndexScope": "per_service_session",
+        "sourceMode": source_payload.get("sourceMode"),
+        "frameLayout": geometry_payload.get("frameLayout"),
+        "displayPlaneRegion": split_structure.get("displayPlaneRegion"),
+        "rawPlaneRegion": split_structure.get("rawPlaneRegion"),
+        "orientationReference": orientation.get("reference"),
+        "serverTransformApplied": orientation.get("serverTransformApplied"),
+        "recommendedDisplayEndpoint": "/stream.mjpeg?palette=grayscale",
+        "recommendedDisplayInterpretation": "display_plane_gray8_for_manual_alignment",
+        "recommendedRawEndpoint": "/thermal_raw/latest.bin",
+        "recommendedRawInterpretation": "raw_plane_uint16_le_kelvin_x64_for_future_fusion",
+        "debugPalette": "inferno",
     }
 
 

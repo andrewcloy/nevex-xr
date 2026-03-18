@@ -100,6 +100,11 @@ Practical usage:
 - `GET /thermal_raw/latest.bin` returns the newest raw 16-bit thermal plane plus lightweight metadata headers
 - `GET /stream.mjpeg?...` is the preferred XR display path
 
+Compact calibration-support summary:
+
+- `status.json.registration` and `meta.json.registration` now group the most important registration assumptions into one block
+- this block is intended to save the XR app or operator tools from having to join timing, source, and geometry data manually for each session
+
 ## Thermal Health States
 
 `GET /healthz` and the JSON metadata endpoints expose a `health.state` field with
@@ -138,7 +143,8 @@ Related health fields include:
 Notes:
 
 - `palette=grayscale` preserves the normalized 8-bit thermal image directly
-- `palette=inferno` returns a colorized output frame for operator viewing, not a raw analysis surface
+- `palette=grayscale` is the recommended view for manual by-eye alignment and normal operator/runtime viewing
+- `palette=inferno` returns a colorized output frame for debugging, contrast exploration, and operator false-color inspection
 - grayscale is the recommended XR ingest default because it keeps interpretation simple and leaves false-color policy to the client
 
 ### Thermal Raw
@@ -156,6 +162,12 @@ Temperature conversion:
 - `celsius = (raw_word / 64.0) - 273.15`
 
 The raw path is intentionally separate from the display path.
+
+Raw/display interpretation guidance:
+
+- use the display plane for live viewing and manual registration
+- use grayscale display first for alignment judgments, then use inferno only if it helps inspect ambiguous heat boundaries
+- use the raw path for future fusion, temperature analysis, or any later registration logic that needs stable numeric thermal values rather than display normalization
 
 ## Geometry And Orientation Assumptions
 
@@ -199,6 +211,7 @@ Palette/source guidance:
 - endpoint paths
 - source identity and mode
 - geometry and orientation assumptions
+- compact registration assumptions
 - thermal display contract
 - raw contract
 - current health snapshot
@@ -226,6 +239,15 @@ the earlier contract.
 
 - `healthState`
 - `serviceSessionId`
+- `registration.primaryTimingField`
+- `registration.restartBoundaryField`
+- `registration.frameIndexScope`
+- `registration.sourceMode`
+- `registration.frameLayout`
+- `registration.displayPlaneRegion`
+- `registration.rawPlaneRegion`
+- `registration.orientationReference`
+- `registration.serverTransformApplied`
 - `source.sourceMode`
 - `source.selectedPalette`
 - `geometry.captureWidth`
@@ -404,15 +426,19 @@ baselines, not final over-the-network XR latency guarantees.
 
 Recommended first manual alignment loop:
 
-1. start the thermal service with `./jetson_runtime/ensure_p2_pro_thermal_server.sh start`
+1. ensure the thermal service is healthy with `./jetson_runtime/ensure_p2_pro_thermal_server.sh status`
 2. confirm `GET /status.json` reports `healthState=streaming`
-3. run the XR app in live thermal mode
-4. use XR-side alignment controls to adjust translation, rotation, scale, or any other registration parameters
-5. record the final transform values together with the current `serviceSessionId`, `sourceMode`, and geometry assumptions
+3. optionally inspect `GET /meta.json` to confirm `sourceMode`, `frameLayout`, split-plane assumptions, and `serviceSessionId`
+4. launch the XR app in Live thermal mode
+5. use XR-side alignment controls to adjust translation, rotation, scale, or any other registration parameters
+6. align thermal by eye using grayscale display first; use inferno only as a debug aid if feature boundaries are hard to see
+7. record the final transform values, or trust the XR app's persisted calibration values if that workflow is already in use
+8. restart the thermal service or XR app and verify the persisted transform still produces the expected alignment
 
 Operator note:
 
 - if the thermal image looks mirrored, flipped, or rotated in XR, treat that as a registration/calibration finding and record the XR-side correction first
+- use `status.json.registration` as the fastest single block for restart boundary, timing anchor, plane interpretation, and orientation assumptions during a calibration session
 - do not change the Jetson thermal service orientation behavior during the first manual registration pass unless a deliberate server-side transform policy is chosen later
 
 ## Resource Impact
