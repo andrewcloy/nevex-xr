@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import os
 import time
 from typing import Any
 
@@ -69,15 +70,32 @@ class P2ProThermalCamera:
         self.frame_index = 0
         self.capture: cv2.VideoCapture | None = None
         self.last_monotonic_timestamp_ns: int | None = None
+        self.last_successful_frame_monotonic_ns: int | None = None
         self.capture_fps_observed: float | None = None
+        self.reconnect_attempt_count = 0
+        self.open_count = 0
+        self.last_error_text: str | None = None
 
     def open(self) -> None:
         if self.capture is not None and self.capture.isOpened():
             return
 
+        if self.capture is not None:
+            self.close(reset_timing=False)
+
+        if not self.is_device_present():
+            self.last_error_text = (
+                f"Thermal capture device {self.device_path} is not present."
+            )
+            raise RuntimeError(self.last_error_text)
+
         capture = cv2.VideoCapture(self.device_path, cv2.CAP_V4L)
         if not capture.isOpened():
-            raise RuntimeError(f"Could not open thermal capture device {self.device_path}.")
+            self.last_error_text = (
+                f"Could not open thermal capture device {self.device_path}."
+            )
+            capture.release()
+            raise RuntimeError(self.last_error_text)
 
         # Jetson's OpenCV build expects this property as a numeric value.
         capture.set(cv2.CAP_PROP_CONVERT_RGB, 0.0)
@@ -86,20 +104,60 @@ class P2ProThermalCamera:
         capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.capture_height)
         capture.set(cv2.CAP_PROP_FPS, self.fps)
         self.capture = capture
+        self.open_count += 1
+        self.last_error_text = None
 
-    def close(self) -> None:
+    def close(self, *, reset_timing: bool = False) -> None:
         if self.capture is not None:
             self.capture.release()
             self.capture = None
+        if reset_timing:
+            self.last_monotonic_timestamp_ns = None
+            self.last_successful_frame_monotonic_ns = None
+            self.capture_fps_observed = None
+
+    def is_device_present(self) -> bool:
+        return os.path.exists(self.device_path)
+
+    def is_capture_open(self) -> bool:
+        return self.capture is not None and self.capture.isOpened()
+
+    def get_runtime_state(self) -> dict[str, Any]:
+        return {
+            "devicePath": self.device_path,
+            "devicePresent": self.is_device_present(),
+            "captureOpen": self.is_capture_open(),
+            "requestedWidth": self.capture_width,
+            "requestedHeight": self.capture_height,
+            "requestedFps": self.fps,
+            "openCount": self.open_count,
+            "reconnectAttemptCount": self.reconnect_attempt_count,
+            "lastErrorText": self.last_error_text,
+        }
+
+    def _reset_after_failure(self, message: str) -> None:
+        self.reconnect_attempt_count += 1
+        self.last_error_text = message
+        self.close(reset_timing=True)
 
     def read_frame(self) -> P2ProThermalFrame:
-        self.open()
+        try:
+            self.open()
+        except Exception as error:  # noqa: BLE001
+            self._reset_after_failure(str(error))
+            raise
         assert self.capture is not None
         ok, frame = self.capture.read()
         if not ok or frame is None:
-            raise RuntimeError(
+            message = (
                 f"Could not read a thermal frame from {self.device_path}."
             )
+            if not self.is_device_present():
+                message = (
+                    f"Thermal capture device {self.device_path} disappeared during capture."
+                )
+            self._reset_after_failure(message)
+            raise RuntimeError(message)
 
         monotonic_timestamp_ns = time.monotonic_ns()
         capture_interval_ms = None
@@ -112,6 +170,8 @@ class P2ProThermalCamera:
                 capture_interval_ms,
             )
         self.last_monotonic_timestamp_ns = monotonic_timestamp_ns
+        self.last_successful_frame_monotonic_ns = monotonic_timestamp_ns
+        self.last_error_text = None
         parsed_frame = parse_p2_pro_frame(
             frame,
             device_path=self.device_path,

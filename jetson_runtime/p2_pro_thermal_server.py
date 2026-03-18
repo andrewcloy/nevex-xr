@@ -7,6 +7,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import time
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from nevex_xr.p2_pro_thermal import (
@@ -22,38 +23,80 @@ from nevex_xr.p2_pro_thermal import (
 )
 
 MJPEG_BOUNDARY = "nevex-thermal-frame"
+MIN_STALE_AFTER_MS = 250.0
+STALE_AFTER_FRAME_MULTIPLIER = 8.0
+CAPTURE_RETRY_DELAY_SECONDS = 0.5
 
 
 class ThermalFrameStore:
     def __init__(self) -> None:
         self.condition = threading.Condition()
         self.latest_frame: P2ProThermalFrame | None = None
+        self.camera_runtime_state: dict[str, Any] = {}
         self.last_error: str | None = None
+        self.last_frame_at_ms: int | None = None
+        self.last_error_at_ms: int | None = None
         self.updated_at_ms: int | None = None
+        self.capture_error_count = 0
+        self.consecutive_error_count = 0
         self.active_stream_clients = 0
+        self.service_started_at_ms = int(time.time() * 1000)
+        self.service_started_monotonic_ns = time.monotonic_ns()
+        self.service_session_id = (
+            f"p2-pro-thermal-{self.service_started_at_ms}-{self.service_started_monotonic_ns}"
+        )
 
-    def update_frame(self, frame: P2ProThermalFrame) -> None:
+    def update_frame(
+        self,
+        frame: P2ProThermalFrame,
+        *,
+        camera_runtime_state: dict[str, Any],
+    ) -> None:
         with self.condition:
             self.latest_frame = frame
+            self.camera_runtime_state = dict(camera_runtime_state)
             self.last_error = None
-            self.updated_at_ms = int(time.time() * 1000)
+            now_ms = int(time.time() * 1000)
+            self.last_frame_at_ms = now_ms
+            self.updated_at_ms = now_ms
+            self.consecutive_error_count = 0
             self.condition.notify_all()
 
-    def update_error(self, message: str) -> None:
+    def update_error(
+        self,
+        message: str,
+        *,
+        camera_runtime_state: dict[str, Any],
+    ) -> None:
         with self.condition:
             self.last_error = message
-            self.updated_at_ms = int(time.time() * 1000)
+            self.camera_runtime_state = dict(camera_runtime_state)
+            now_ms = int(time.time() * 1000)
+            self.last_error_at_ms = now_ms
+            self.updated_at_ms = now_ms
+            self.capture_error_count += 1
+            self.consecutive_error_count += 1
             self.condition.notify_all()
 
     def snapshot(
         self,
-    ) -> tuple[P2ProThermalFrame | None, str | None, int | None, int]:
+    ) -> tuple[P2ProThermalFrame | None, dict[str, Any]]:
         with self.condition:
             return (
                 self.latest_frame,
-                self.last_error,
-                self.updated_at_ms,
-                self.active_stream_clients,
+                {
+                    "cameraRuntimeState": dict(self.camera_runtime_state),
+                    "lastError": self.last_error,
+                    "lastFrameAtMs": self.last_frame_at_ms,
+                    "lastErrorAtMs": self.last_error_at_ms,
+                    "updatedAtMs": self.updated_at_ms,
+                    "captureErrorCount": self.capture_error_count,
+                    "consecutiveErrorCount": self.consecutive_error_count,
+                    "activeStreamClients": self.active_stream_clients,
+                    "serviceStartedAtMs": self.service_started_at_ms,
+                    "serviceStartedMonotonicNs": self.service_started_monotonic_ns,
+                    "serviceSessionId": self.service_session_id,
+                },
             )
 
     def wait_for_next_frame(
@@ -61,7 +104,7 @@ class ThermalFrameStore:
         *,
         last_frame_index: int | None,
         timeout_seconds: float,
-    ) -> tuple[P2ProThermalFrame | None, str | None, int | None, int]:
+    ) -> tuple[P2ProThermalFrame | None, dict[str, Any]]:
         with self.condition:
             def has_new_frame() -> bool:
                 return (
@@ -73,9 +116,19 @@ class ThermalFrameStore:
                 self.condition.wait(timeout_seconds)
             return (
                 self.latest_frame,
-                self.last_error,
-                self.updated_at_ms,
-                self.active_stream_clients,
+                {
+                    "cameraRuntimeState": dict(self.camera_runtime_state),
+                    "lastError": self.last_error,
+                    "lastFrameAtMs": self.last_frame_at_ms,
+                    "lastErrorAtMs": self.last_error_at_ms,
+                    "updatedAtMs": self.updated_at_ms,
+                    "captureErrorCount": self.capture_error_count,
+                    "consecutiveErrorCount": self.consecutive_error_count,
+                    "activeStreamClients": self.active_stream_clients,
+                    "serviceStartedAtMs": self.service_started_at_ms,
+                    "serviceStartedMonotonicNs": self.service_started_monotonic_ns,
+                    "serviceSessionId": self.service_session_id,
+                },
             )
 
     def increment_stream_clients(self) -> None:
@@ -134,15 +187,15 @@ def build_handler(store: ThermalFrameStore):
             parsed_url = urlsplit(self.path)
             query = parse_qs(parsed_url.query)
             palette = resolve_palette(query.get("palette", ["grayscale"])[0])
-            frame, last_error, updated_at_ms, active_stream_clients = store.snapshot()
+            frame, service_state = store.snapshot()
+            health = build_service_health_snapshot(frame, service_state)
 
             if parsed_url.path == "/healthz":
                 payload = {
-                    "ok": frame is not None and last_error is None,
-                    "lastError": last_error,
-                    "updatedAtMs": updated_at_ms,
+                    "ok": health["state"] in {"connected", "streaming"},
+                    "updatedAtMs": service_state["updatedAtMs"],
                     "frameLayout": frame.metadata.frame_layout if frame else None,
-                    "activeStreamClients": active_stream_clients,
+                    "health": health,
                 }
                 self._send_json(payload, HTTPStatus.OK)
                 return
@@ -152,18 +205,26 @@ def build_handler(store: ThermalFrameStore):
                     self._send_json(
                         {
                             "ok": False,
-                            "lastError": last_error,
-                            "updatedAtMs": updated_at_ms,
-                            "activeStreamClients": active_stream_clients,
+                            "updatedAtMs": service_state["updatedAtMs"],
+                            "health": health,
                         },
                         HTTPStatus.SERVICE_UNAVAILABLE,
                     )
                     return
                 payload = build_meta_payload(
                     frame,
-                    updated_at_ms=updated_at_ms,
-                    active_stream_clients=active_stream_clients,
+                    service_state=service_state,
+                    health=health,
                     palette=palette,
+                )
+                self._send_json(payload, HTTPStatus.OK)
+                return
+
+            if parsed_url.path == "/status.json":
+                payload = build_status_payload(
+                    frame,
+                    service_state=service_state,
+                    health=health,
                 )
                 self._send_json(payload, HTTPStatus.OK)
                 return
@@ -173,17 +234,17 @@ def build_handler(store: ThermalFrameStore):
                     self._send_json(
                         {
                             "ok": False,
-                            "lastError": last_error,
-                            "updatedAtMs": updated_at_ms,
-                            "activeStreamClients": active_stream_clients,
+                            "updatedAtMs": service_state["updatedAtMs"],
+                            "health": health,
                         },
                         HTTPStatus.SERVICE_UNAVAILABLE,
                     )
                     return
                 payload = build_metrics_payload(
                     frame,
-                    updated_at_ms=updated_at_ms,
-                    active_stream_clients=active_stream_clients,
+                    service_state=service_state,
+                    health=health,
+                    palette=palette,
                 )
                 self._send_json(payload, HTTPStatus.OK)
                 return
@@ -219,7 +280,33 @@ def build_handler(store: ThermalFrameStore):
                         "No raw thermal plane available.",
                     )
                     return
-                self._send_bytes(frame.raw16le_bytes, "application/octet-stream")
+                extra_headers = {
+                    "X-Thermal-Service-Session-Id": str(health["serviceSessionId"]),
+                    "X-Thermal-Frame-Index": str(frame.metadata.frame_index),
+                    "X-Thermal-Timestamp-Ms": str(frame.metadata.timestamp_ms),
+                    "X-Thermal-Monotonic-Ns": str(frame.metadata.monotonic_timestamp_ns),
+                    "X-Thermal-Capture-Age-Ms": f"{resolve_capture_age_ms(frame):.2f}",
+                    "X-Thermal-Capture-Interval-Ms": str(
+                        frame.metadata.capture_interval_ms or 0
+                    ),
+                    "X-Thermal-Capture-Fps-Observed": str(
+                        frame.metadata.capture_fps_observed or 0
+                    ),
+                    "X-Thermal-Health-State": str(health["state"]),
+                    "X-Thermal-Raw-Width": str(frame.metadata.raw_width or 0),
+                    "X-Thermal-Raw-Height": str(frame.metadata.raw_height or 0),
+                    "X-Thermal-Raw-Format": str(frame.metadata.raw_encoding or ""),
+                    "X-Thermal-Raw-Endianness": "little",
+                    "X-Thermal-Min-Celsius": str(frame.metadata.min_celsius or 0),
+                    "X-Thermal-Max-Celsius": str(frame.metadata.max_celsius or 0),
+                    "X-Thermal-Avg-Celsius": str(frame.metadata.avg_celsius or 0),
+                    "X-Thermal-Center-Celsius": str(frame.metadata.center_celsius or 0),
+                }
+                self._send_bytes(
+                    frame.raw16le_bytes,
+                    "application/octet-stream",
+                    extra_headers=extra_headers,
+                )
                 return
 
             if parsed_url.path == "/stream.mjpeg":
@@ -243,10 +330,19 @@ def build_handler(store: ThermalFrameStore):
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_bytes(self, body: bytes, content_type: str) -> None:
+        def _send_bytes(
+            self,
+            body: bytes,
+            content_type: str,
+            *,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            if extra_headers:
+                for key, value in extra_headers.items():
+                    self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -264,10 +360,11 @@ def build_handler(store: ThermalFrameStore):
             store.increment_stream_clients()
             try:
                 while True:
-                    frame, _, _, active_stream_clients = store.wait_for_next_frame(
+                    frame, service_state = store.wait_for_next_frame(
                         last_frame_index=last_frame_index,
                         timeout_seconds=1.0,
                     )
+                    health = build_service_health_snapshot(frame, service_state)
                     if frame is None or frame.metadata.frame_index == last_frame_index:
                         continue
 
@@ -279,17 +376,22 @@ def build_handler(store: ThermalFrameStore):
                         f"--{MJPEG_BOUNDARY}",
                         "Content-Type: image/jpeg",
                         f"Content-Length: {len(jpeg_bytes)}",
+                        f"X-Thermal-Service-Session-Id: {health['serviceSessionId']}",
                         f"X-Thermal-Frame-Index: {frame.metadata.frame_index}",
                         f"X-Thermal-Timestamp-Ms: {frame.metadata.timestamp_ms}",
                         f"X-Thermal-Monotonic-Ns: {frame.metadata.monotonic_timestamp_ns}",
                         f"X-Thermal-Capture-Age-Ms: {capture_age_ms:.2f}",
+                        f"X-Thermal-Capture-Interval-Ms: {frame.metadata.capture_interval_ms or 0}",
                         f"X-Thermal-Capture-Fps-Observed: {frame.metadata.capture_fps_observed or 0}",
                         f"X-Thermal-Palette: {palette}",
+                        f"X-Thermal-Health-State: {health['state']}",
                         f"X-Thermal-Min-Celsius: {frame.metadata.min_celsius or 0}",
                         f"X-Thermal-Max-Celsius: {frame.metadata.max_celsius or 0}",
                         f"X-Thermal-Avg-Celsius: {frame.metadata.avg_celsius or 0}",
                         f"X-Thermal-Center-Celsius: {frame.metadata.center_celsius or 0}",
-                        f"X-Thermal-Active-Clients: {active_stream_clients}",
+                        f"X-Thermal-Active-Clients: {service_state['activeStreamClients']}",
+                        f"X-Thermal-Frame-Width: {frame.metadata.display_width}",
+                        f"X-Thermal-Frame-Height: {frame.metadata.display_height}",
                         "",
                         "",
                     ]
@@ -313,26 +415,75 @@ def capture_loop(
     while not stop_event.is_set():
         try:
             frame = camera.read_frame()
-            store.update_frame(frame)
+            store.update_frame(frame, camera_runtime_state=camera.get_runtime_state())
         except Exception as error:  # noqa: BLE001
-            store.update_error(str(error))
-            time.sleep(0.5)
+            store.update_error(
+                str(error),
+                camera_runtime_state=camera.get_runtime_state(),
+            )
+            time.sleep(CAPTURE_RETRY_DELAY_SECONDS)
+
+
+def build_service_health_snapshot(
+    frame: P2ProThermalFrame | None,
+    service_state: dict[str, Any],
+) -> dict[str, Any]:
+    camera_runtime_state = service_state["cameraRuntimeState"]
+    device_present = bool(camera_runtime_state.get("devicePresent"))
+    capture_open = bool(camera_runtime_state.get("captureOpen"))
+    capture_age_ms = round(resolve_capture_age_ms(frame), 2) if frame else None
+    stale_after_ms = round(resolve_stale_after_ms(frame, camera_runtime_state), 2)
+    if frame is None:
+        state = "connected" if device_present and service_state["lastError"] is None else "error"
+    elif capture_age_ms is not None and capture_age_ms > stale_after_ms:
+        state = "stale" if device_present else "error"
+    else:
+        state = "streaming"
+
+    return {
+        "state": state,
+        "devicePresent": device_present,
+        "captureOpen": capture_open,
+        "captureAgeMs": capture_age_ms,
+        "staleAfterMs": stale_after_ms,
+        "lastFrameAtMs": service_state["lastFrameAtMs"],
+        "lastErrorAtMs": service_state["lastErrorAtMs"],
+        "lastErrorText": service_state["lastError"],
+        "captureErrorCount": service_state["captureErrorCount"],
+        "consecutiveErrorCount": service_state["consecutiveErrorCount"],
+        "activeStreamClients": service_state["activeStreamClients"],
+        "serviceStartedAtMs": service_state["serviceStartedAtMs"],
+        "serviceUptimeMs": round(
+            (time.monotonic_ns() - service_state["serviceStartedMonotonicNs"])
+            / 1_000_000.0,
+            2,
+        ),
+        "serviceSessionId": service_state["serviceSessionId"],
+        "reconnectAttemptCount": camera_runtime_state.get("reconnectAttemptCount", 0),
+        "openCount": camera_runtime_state.get("openCount", 0),
+        "requestedWidth": camera_runtime_state.get("requestedWidth"),
+        "requestedHeight": camera_runtime_state.get("requestedHeight"),
+        "requestedFps": camera_runtime_state.get("requestedFps"),
+        "devicePath": camera_runtime_state.get("devicePath"),
+    }
 
 
 def build_meta_payload(
     frame: P2ProThermalFrame,
     *,
-    updated_at_ms: int | None,
-    active_stream_clients: int,
+    service_state: dict[str, Any],
+    health: dict[str, Any],
     palette: str,
 ) -> dict:
     return {
         "ok": True,
-        "updatedAtMs": updated_at_ms,
-        "activeStreamClients": active_stream_clients,
+        "serviceSessionId": health["serviceSessionId"],
+        "updatedAtMs": service_state["updatedAtMs"],
+        "health": health,
         "endpoints": {
             "health": "/healthz",
             "metadata": "/meta.json",
+            "status": "/status.json",
             "metrics": "/metrics.json",
             "thermalDisplayPng": "/thermal_display/latest.png",
             "thermalRawBin": "/thermal_raw/latest.bin",
@@ -342,7 +493,9 @@ def build_meta_payload(
             "width": frame.metadata.display_width,
             "height": frame.metadata.display_height,
             "format": "gray8",
+            "selectedOutputFormat": "gray8" if palette == "grayscale" else "colorized_jpeg_or_png",
             "defaultPalette": "grayscale",
+            "supportedPalettes": ["grayscale", "inferno"],
             "selectedPalette": palette,
         },
         "thermalRaw": {
@@ -350,6 +503,32 @@ def build_meta_payload(
             "height": frame.metadata.raw_height,
             "format": frame.metadata.raw_encoding,
             "bytesPerFrame": len(frame.raw16le_bytes) if frame.raw16le_bytes else None,
+            "endianness": "little",
+            "temperatureFormulaCelsius": "(raw_word / 64.0) - 273.15",
+        },
+        "timing": {
+            "serviceSessionId": health["serviceSessionId"],
+            "frameIndexScope": "per_service_session",
+            "frameIndexMonotonic": True,
+            "frameIndexResetsOnServiceRestart": True,
+            "timestampMsSource": "time.time() wall clock at frame parse time",
+            "monotonicTimestampNsSource": "time.monotonic_ns() after successful capture read",
+            "captureAgeMsClock": "service monotonic clock",
+            "captureAgeMsFormula": "(time.monotonic_ns() - frame.monotonicTimestampNs) / 1_000_000.0",
+            "recommendedAlignmentField": "monotonicTimestampNs",
+            "requestedCadenceFps": health["requestedFps"],
+        },
+        "frame": {
+            "frameIndex": frame.metadata.frame_index,
+            "timestampMs": frame.metadata.timestamp_ms,
+            "monotonicTimestampNs": frame.metadata.monotonic_timestamp_ns,
+            "captureAgeMs": round(resolve_capture_age_ms(frame), 2),
+            "captureIntervalMs": frame.metadata.capture_interval_ms,
+            "captureFpsObserved": frame.metadata.capture_fps_observed,
+            "minCelsius": frame.metadata.min_celsius,
+            "maxCelsius": frame.metadata.max_celsius,
+            "avgCelsius": frame.metadata.avg_celsius,
+            "centerCelsius": frame.metadata.center_celsius,
         },
         "metadata": {
             "frameIndex": frame.metadata.frame_index,
@@ -370,17 +549,68 @@ def build_meta_payload(
 def build_metrics_payload(
     frame: P2ProThermalFrame,
     *,
-    updated_at_ms: int | None,
-    active_stream_clients: int,
+    service_state: dict[str, Any],
+    health: dict[str, Any],
+    palette: str,
 ) -> dict:
     return {
         "ok": True,
-        "updatedAtMs": updated_at_ms,
+        "serviceSessionId": health["serviceSessionId"],
+        "updatedAtMs": service_state["updatedAtMs"],
+        "health": health,
+        "healthState": health["state"],
         "frameIndex": frame.metadata.frame_index,
+        "timestampMs": frame.metadata.timestamp_ms,
+        "monotonicTimestampNs": frame.metadata.monotonic_timestamp_ns,
         "captureAgeMs": round(resolve_capture_age_ms(frame), 2),
         "captureIntervalMs": frame.metadata.capture_interval_ms,
         "captureFpsObserved": frame.metadata.capture_fps_observed,
-        "activeStreamClients": active_stream_clients,
+        "displayWidth": frame.metadata.display_width,
+        "displayHeight": frame.metadata.display_height,
+        "rawWidth": frame.metadata.raw_width,
+        "rawHeight": frame.metadata.raw_height,
+        "selectedPalette": palette,
+        "activeStreamClients": service_state["activeStreamClients"],
+    }
+
+
+def build_status_payload(
+    frame: P2ProThermalFrame | None,
+    *,
+    service_state: dict[str, Any],
+    health: dict[str, Any],
+) -> dict:
+    return {
+        "ok": health["state"] in {"connected", "streaming"},
+        "serviceSessionId": health["serviceSessionId"],
+        "updatedAtMs": service_state["updatedAtMs"],
+        "healthState": health["state"],
+        "health": {
+            "state": health["state"],
+            "captureAgeMs": health["captureAgeMs"],
+            "staleAfterMs": health["staleAfterMs"],
+            "captureErrorCount": health["captureErrorCount"],
+            "consecutiveErrorCount": health["consecutiveErrorCount"],
+            "reconnectAttemptCount": health["reconnectAttemptCount"],
+            "activeStreamClients": health["activeStreamClients"],
+            "devicePresent": health["devicePresent"],
+            "captureOpen": health["captureOpen"],
+            "lastErrorText": health["lastErrorText"],
+        },
+        "frame": {
+            "frameIndex": frame.metadata.frame_index if frame else None,
+            "timestampMs": frame.metadata.timestamp_ms if frame else None,
+            "monotonicTimestampNs": frame.metadata.monotonic_timestamp_ns if frame else None,
+            "captureAgeMs": round(resolve_capture_age_ms(frame), 2)
+            if frame is not None
+            else None,
+            "captureIntervalMs": frame.metadata.capture_interval_ms if frame else None,
+            "captureFpsObserved": frame.metadata.capture_fps_observed if frame else None,
+            "displayWidth": frame.metadata.display_width if frame else None,
+            "displayHeight": frame.metadata.display_height if frame else None,
+            "rawWidth": frame.metadata.raw_width if frame else None,
+            "rawHeight": frame.metadata.raw_height if frame else None,
+        },
     }
 
 
@@ -398,6 +628,20 @@ def resolve_palette(raw_palette: str) -> str:
     return "grayscale"
 
 
+def resolve_stale_after_ms(
+    frame: P2ProThermalFrame | None,
+    camera_runtime_state: dict[str, Any],
+) -> float:
+    capture_interval_ms = frame.metadata.capture_interval_ms if frame else None
+    if capture_interval_ms is None:
+        requested_fps = camera_runtime_state.get("requestedFps")
+        if isinstance(requested_fps, (int, float)) and requested_fps > 0:
+            capture_interval_ms = 1000.0 / float(requested_fps)
+    if capture_interval_ms is None or capture_interval_ms <= 0:
+        return MIN_STALE_AFTER_MS
+    return max(MIN_STALE_AFTER_MS, capture_interval_ms * STALE_AFTER_FRAME_MULTIPLIER)
+
+
 def main() -> int:
     args = parse_args()
     camera = P2ProThermalCamera(
@@ -407,6 +651,7 @@ def main() -> int:
         fps=args.fps,
     )
     store = ThermalFrameStore()
+    store.camera_runtime_state = camera.get_runtime_state()
     stop_event = threading.Event()
     worker = threading.Thread(
         target=capture_loop,

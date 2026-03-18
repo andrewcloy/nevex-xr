@@ -2,13 +2,46 @@
 
 This note describes the Jetson-local thermal delivery path for the InfiRay P2 Pro.
 
-The thermal path is intentionally separate from the visible stereo sender.
+The thermal path is intentionally separate from the visible stereo sender and must
+remain separate during this phase.
 
 - Visible stereo sender: `ws://<jetson-ip>:8090/jetson/messages`
 - Thermal server: `http://<jetson-ip>:8092`
 
-The thermal server currently binds to `127.0.0.1:8092` by default for bring-up.
-Expose it more broadly only when the XR-side client is ready to consume it.
+No thermal data is merged into the stereo sender protocol in this pass.
+
+## Thermal Service Bring-Up
+
+Preferred bring-up command:
+
+- `./jetson_runtime/ensure_p2_pro_thermal_server.sh`
+
+Explicit operator commands:
+
+- `./jetson_runtime/ensure_p2_pro_thermal_server.sh start`
+- `./jetson_runtime/ensure_p2_pro_thermal_server.sh stop`
+- `./jetson_runtime/ensure_p2_pro_thermal_server.sh restart`
+- `./jetson_runtime/ensure_p2_pro_thermal_server.sh status`
+
+Force a clean thermal-only restart:
+
+- `NEVEX_P2_PRO_THERMAL_FORCE_RESTART=1 ./jetson_runtime/ensure_p2_pro_thermal_server.sh`
+
+Useful overrides:
+
+- `NEVEX_P2_PRO_DEVICE_PATH=/dev/video2`
+- `NEVEX_P2_PRO_THERMAL_HOST=0.0.0.0`
+- `NEVEX_P2_PRO_THERMAL_PORT=8092`
+- `NEVEX_P2_PRO_FPS=25`
+
+The helper script only manages the separate Python thermal service on `:8092`.
+It does not touch the stereo sender on `:8090`.
+
+`status` behavior:
+
+- prefers `GET /status.json` when the live thermal service supports it
+- falls back to `GET /healthz` on older live builds so operators still get useful output
+- reports only on the thermal service path and does not inspect or modify the stereo sender
 
 ## Preferred XR Consumption
 
@@ -21,15 +54,17 @@ Why this is the preferred first step:
 - lowest integration complexity
 - easy to validate in browsers and Android networking code
 - no protocol coupling with the stereo sender
-- each multipart frame carries timing and temperature headers
+- each multipart frame carries timing headers for later alignment work
+- the server remains usable even if the thermal camera temporarily disconnects
 
 Recommended first XR mode:
 
 - consume grayscale MJPEG for display
-- poll `GET /meta.json` only when additional metadata snapshots are needed
+- use MJPEG frame headers for per-frame timing
+- poll `GET /meta.json` only when a fresh contract snapshot is needed
 - keep raw thermal consumption separate until a raw-data client path is needed
 
-## Endpoints
+## Exact Endpoints
 
 Base URL:
 
@@ -38,6 +73,7 @@ Base URL:
 Health and metadata:
 
 - `GET /healthz`
+- `GET /status.json`
 - `GET /meta.json`
 - `GET /metrics.json`
 
@@ -49,10 +85,44 @@ Frame payloads:
 - `GET /stream.mjpeg?palette=grayscale`
 - `GET /stream.mjpeg?palette=inferno`
 
-Legacy aliases retained for convenience:
+Legacy aliases retained for compatibility:
 
 - `GET /thermal/latest.png`
 - `GET /thermal/raw16le.bin`
+
+Practical usage:
+
+- `GET /healthz` reports service reachability plus an explicit thermal health state
+- `GET /status.json` returns a small polling-friendly summary for operators, XR tooling, or reconnect logic
+- `GET /meta.json` returns a stable contract snapshot for display, raw, endpoints, frame timing, and health
+- `GET /metrics.json` returns a lighter-weight polling payload for ongoing status checks
+- `GET /thermal_display/latest.png` returns the newest normalized thermal display frame
+- `GET /thermal_raw/latest.bin` returns the newest raw 16-bit thermal plane plus lightweight metadata headers
+- `GET /stream.mjpeg?...` is the preferred XR display path
+
+## Thermal Health States
+
+`GET /healthz` and the JSON metadata endpoints expose a `health.state` field with
+one of these values:
+
+- `connected`: the device node exists and the service is up, but a fresh frame has not been published yet
+- `streaming`: fresh frames are arriving and capture age is inside the stale threshold
+- `stale`: the service still has a last frame, but it is older than the configured stale threshold
+- `error`: the device is missing or capture/open/read is currently failing
+
+Related health fields include:
+
+- `devicePresent`
+- `captureOpen`
+- `captureAgeMs`
+- `staleAfterMs`
+- `captureErrorCount`
+- `consecutiveErrorCount`
+- `reconnectAttemptCount`
+- `lastErrorText`
+- `lastFrameAtMs`
+- `lastErrorAtMs`
+- `serviceUptimeMs`
 
 ## Standardized Formats
 
@@ -61,12 +131,15 @@ Legacy aliases retained for convenience:
 `thermal_display` is the XR-facing image plane.
 
 - dimensions: `256x192`
-- format: `gray8`
+- source format: `gray8`
 - default palette: `grayscale`
 - optional palette: `inferno`
 
-The grayscale display is derived from the preserved thermal raw plane, not from a
-separate fused visible-light transport.
+Notes:
+
+- `palette=grayscale` preserves the normalized 8-bit thermal image directly
+- `palette=inferno` returns a colorized output frame for operator viewing, not a raw analysis surface
+- grayscale is the recommended XR ingest default because it keeps interpretation simple and leaves false-color policy to the client
 
 ### Thermal Raw
 
@@ -74,51 +147,193 @@ separate fused visible-light transport.
 
 - dimensions: `256x192`
 - format: `uint16_le_kelvin_x64`
+- bytes per pixel: `2`
 - bytes per frame: `98304`
+- endianness: `little`
 
 Temperature conversion:
 
 - `celsius = (raw_word / 64.0) - 273.15`
 
-## Metadata
+The raw path is intentionally separate from the display path.
+
+## Metadata Contract
 
 `GET /meta.json` returns:
 
-- thermal display dimensions and format
-- raw plane dimensions and format
-- current endpoints
-- the latest frame metadata
+- endpoint paths
+- thermal display contract
+- raw contract
+- current health snapshot
+- a stable frame timing block
+- service session identity for restart detection
+- the full parsed thermal metadata object for debugging
 
-Key timing and temperature fields:
+Key per-frame fields for future fusion and XR timing work:
 
+- `frame.frameIndex`
+- `frame.timestampMs`
+- `frame.monotonicTimestampNs`
+- `frame.captureAgeMs`
+- `frame.captureIntervalMs`
+- `frame.captureFpsObserved`
+- `frame.minCelsius`
+- `frame.maxCelsius`
+- `frame.avgCelsius`
+- `frame.centerCelsius`
+
+The same timing fields are also retained under `metadata` for compatibility with
+the earlier contract.
+
+`GET /status.json` is the smallest summary payload and includes:
+
+- `healthState`
+- `serviceSessionId`
+- `frame.frameIndex`
+- `frame.timestampMs`
+- `frame.monotonicTimestampNs`
+- `frame.captureAgeMs`
+- `frame.captureIntervalMs`
+- `frame.captureFpsObserved`
+- `frame.displayWidth`
+- `frame.displayHeight`
+
+`GET /metrics.json` is the lighter polling payload and includes:
+
+- `serviceSessionId`
+- `healthState`
 - `frameIndex`
 - `timestampMs`
 - `monotonicTimestampNs`
 - `captureAgeMs`
 - `captureIntervalMs`
 - `captureFpsObserved`
-- `minCelsius`
-- `maxCelsius`
-- `avgCelsius`
-- `centerCelsius`
+- `displayWidth`
+- `displayHeight`
+- `rawWidth`
+- `rawHeight`
+- `selectedPalette`
+- `health`
 
 ## MJPEG Frame Headers
 
 Each `multipart/x-mixed-replace` frame currently includes:
 
+- `X-Thermal-Service-Session-Id`
 - `X-Thermal-Frame-Index`
 - `X-Thermal-Timestamp-Ms`
 - `X-Thermal-Monotonic-Ns`
 - `X-Thermal-Capture-Age-Ms`
+- `X-Thermal-Capture-Interval-Ms`
 - `X-Thermal-Capture-Fps-Observed`
 - `X-Thermal-Palette`
+- `X-Thermal-Health-State`
 - `X-Thermal-Min-Celsius`
 - `X-Thermal-Max-Celsius`
 - `X-Thermal-Avg-Celsius`
 - `X-Thermal-Center-Celsius`
 - `X-Thermal-Active-Clients`
+- `X-Thermal-Frame-Width`
+- `X-Thermal-Frame-Height`
 
 These headers are intended for later fusion alignment and XR-side timing analysis.
+
+## Raw16 Binary Headers
+
+`GET /thermal_raw/latest.bin` also includes lightweight headers so the raw path is
+self-describing without requiring a second request:
+
+- `X-Thermal-Service-Session-Id`
+- `X-Thermal-Frame-Index`
+- `X-Thermal-Timestamp-Ms`
+- `X-Thermal-Monotonic-Ns`
+- `X-Thermal-Capture-Age-Ms`
+- `X-Thermal-Capture-Interval-Ms`
+- `X-Thermal-Capture-Fps-Observed`
+- `X-Thermal-Health-State`
+- `X-Thermal-Raw-Width`
+- `X-Thermal-Raw-Height`
+- `X-Thermal-Raw-Format`
+- `X-Thermal-Raw-Endianness`
+- `X-Thermal-Min-Celsius`
+- `X-Thermal-Max-Celsius`
+- `X-Thermal-Avg-Celsius`
+- `X-Thermal-Center-Celsius`
+
+The raw payload body is exactly `width * height * 2` bytes of contiguous
+little-endian `uint16` words.
+
+## Recommended Polling Cadence
+
+For the XR client:
+
+- keep `GET /stream.mjpeg?palette=grayscale` open continuously for display
+- optionally poll `GET /status.json` at approximately `1 Hz` if the client wants a very small reconnect/status summary
+- poll `GET /metrics.json` at approximately `1 Hz` to `2 Hz`
+- poll `GET /meta.json` only on initial connect, palette change, reconnect, or troubleshooting
+- avoid polling `thermal_display/latest.png` in parallel with MJPEG unless a snapshot file is explicitly needed
+
+For an ops/debug client:
+
+- `GET /status.json` can be polled at `1 Hz`
+- `GET /healthz` can be polled at `1 Hz`
+- `GET /metrics.json` can be polled at `1 Hz`
+
+## Reconnect Expectations
+
+The thermal service is designed to stay up while retrying camera access.
+
+Expected behavior:
+
+- if the P2 Pro is unplugged, the service remains reachable on `:8092`
+- health transitions to `error` or `stale`
+- `captureErrorCount` and `reconnectAttemptCount` increase while retries continue
+- after the device is replugged and V4L2 recovers, the service should resume publishing frames without restarting the Python server
+
+XR-side guidance:
+
+- if MJPEG stops delivering frames, consult `GET /healthz` or `GET /metrics.json`
+- if available, `GET /status.json` is the fastest small-payload polling path for reconnect logic
+- if health is `error` or `stale`, keep the UI in a reconnecting state and reopen the MJPEG request after a short backoff
+- treat `frameIndex` as a fresh sequence after a thermal server restart; do not assume continuity across process restarts
+- detect a thermal service restart by a change in `serviceSessionId`
+
+## Future Synchronization Notes
+
+This pass does not implement thermal/visible fusion.
+
+It does prepare the thermal side for later timing alignment by keeping these fields
+stable and easy to consume:
+
+- `serviceSessionId`
+- `frameIndex`
+- `timestampMs`
+- `monotonicTimestampNs`
+- `captureAgeMs`
+- `captureIntervalMs`
+- `captureFpsObserved`
+
+When future thermal/visible synchronization work begins, the XR app should prefer:
+
+- `monotonicTimestampNs` for same-device alignment math
+- `serviceSessionId` to detect thermal service restarts and frame index epoch changes
+- `frameIndex` for continuity and gap detection
+- `captureAgeMs` for deciding whether a frame is still useful at presentation time
+
+Recommended source of truth for future fusion:
+
+- use `monotonicTimestampNs` as the primary timing anchor
+- use `serviceSessionId + frameIndex` as the continuity key within the thermal service
+- treat `timestampMs` as a wall-clock debugging field, not the primary alignment clock
+- treat `captureAgeMs` as a response-time freshness metric that depends on when the endpoint was queried
+
+Still deferred for the later fusion phase:
+
+- visible/thermal timestamp alignment strategy
+- shared transport or envelope design
+- FOV calibration and registration
+- thermal/visible overlay policy
+- network exposure and auth hardening for non-local clients
 
 ## Expected Rate And Latency
 
@@ -142,21 +357,3 @@ Current observed CPU usage on the Jetson during one active MJPEG client:
 
 The thermal path should remain isolated and must not be merged into the stereo
 sender during this phase.
-
-## Integration Notes For XR
-
-First-stage Android/XR integration should:
-
-1. open `GET /stream.mjpeg?palette=grayscale`
-2. decode JPEG frames at `256x192`
-3. track `X-Thermal-Frame-Index` and `X-Thermal-Monotonic-Ns`
-4. optionally poll `GET /meta.json` for a consistent metadata snapshot
-5. keep the stereo WebSocket on `8090` unchanged
-
-Deferred work for later fusion:
-
-- visible/thermal timestamp alignment
-- shared transport or envelope design
-- FOV calibration and registration
-- thermal/visible overlay policy
-- network exposure and auth hardening for non-local clients
