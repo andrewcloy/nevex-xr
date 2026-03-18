@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from dataclasses import asdict, dataclass
 from math import hypot
 import threading
@@ -26,10 +26,26 @@ DEFAULT_CALIBRATION_MATCH_WINDOW_MS = 150.0
 DEFAULT_CALIBRATION_SAMPLE_INTERVAL_MS = 100
 DEFAULT_CALIBRATION_HISTORY_SIZE = 120
 DEFAULT_VISIBLE_SOURCE_DISCOVERY_INTERVAL_MS = 1000
+DEFAULT_ACCEPTED_MATCH_WINDOW_MS = 90.0
 DEFAULT_THERMAL_THRESHOLD_DELTA_C = 1.5
 DEFAULT_THERMAL_MIN_BLOB_AREA_PX = 9
+DEFAULT_THERMAL_MAX_BLOB_AREA_RATIO = 0.08
+DEFAULT_THERMAL_MIN_CONTRAST_C = 1.0
+DEFAULT_THERMAL_MIN_MOTION_DELTA_C = 0.25
 DEFAULT_VISIBLE_MIN_MOTION_AREA_PX = 100
+DEFAULT_VISIBLE_MAX_BLOB_AREA_RATIO = 0.10
+DEFAULT_VISIBLE_MIN_MEAN_DELTA = 10.0
+DEFAULT_VISIBLE_MIN_COMPACTNESS = 0.04
+DEFAULT_MIN_ACCEPTED_THERMAL_STEP_PX = 2.5
+DEFAULT_MIN_ACCEPTED_VISIBLE_STEP_PX = 16.0
 DEFAULT_TRANSFORM_MIN_MATCH_COUNT = 6
+DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX = 6.0
+DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX = 45.0
+DEFAULT_SOLVE_MAX_RESIDUAL_RMSE_PX = 140.0
+DEFAULT_SOLVE_MIN_SCALE = 0.15
+DEFAULT_SOLVE_MAX_SCALE = 8.0
+DEFAULT_SOLVE_MAX_OFFSET_FACTOR = 2.5
+DEFAULT_RESULT_READY_CONFIDENCE = 0.20
 
 
 @dataclass(frozen=True)
@@ -43,8 +59,15 @@ class ThermalTargetDetection:
     image_width: int
     image_height: int
     blob_area_px: int
+    area_ratio: float
+    bbox_x: int
+    bbox_y: int
+    bbox_width: int
+    bbox_height: int
     max_word: int
     max_celsius: float
+    contrast_celsius: float
+    motion_delta_celsius: float | None
     confidence: float
 
     def to_dict(self) -> dict[str, Any]:
@@ -65,6 +88,14 @@ class VisibleTargetDetection:
     image_width: int
     image_height: int
     blob_area_px: int
+    area_ratio: float
+    bbox_x: int
+    bbox_y: int
+    bbox_width: int
+    bbox_height: int
+    mean_delta: float
+    max_delta: float
+    compactness: float
     confidence: float
 
     def to_dict(self) -> dict[str, Any]:
@@ -80,10 +111,14 @@ class MatchedCalibrationSample:
     thermal_monotonic_timestamp_ns: int
     visible_monotonic_timestamp_ns: int
     time_delta_ms: float
+    thermal_confidence: float
+    visible_confidence: float
     thermal_centroid_x: float
     thermal_centroid_y: float
     visible_centroid_x: float
     visible_centroid_y: float
+    thermal_step_from_previous_px: float | None
+    visible_step_from_previous_px: float | None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -94,19 +129,25 @@ class CalibrationTransformEstimate:
     model: str
     computed_at_monotonic_ns: int
     matched_sample_count: int
-    offset_x: float
-    offset_y: float
-    scale: float
+    offset_x: float | None
+    offset_y: float | None
+    scale: float | None
     confidence: float
-    residual_rmse_px: float
+    residual_rmse_px: float | None
     thermal_spread_px: float
     visible_spread_px: float
+    average_time_delta_ms: float | None
+    max_time_delta_ms: float | None
     match_window_ms: float
     visible_eye: str
     service_session_id: str
     thermal_source_session_id: str | None
     visible_source_session_id: str | None
     visible_monotonic_timestamp_source: str
+    solve_valid: bool
+    published: bool
+    result_state: str
+    reason: str | None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -118,6 +159,8 @@ class ThermalVisibleCalibrationState:
         self.service_session_id = service_session_id
         self.visible_eye = visible_eye
         self.match_window_ms = match_window_ms
+        self.calibration_state = "waiting_for_visible_source"
+        self.calibration_state_note = "Visible preview publisher shared-memory source not discovered yet."
         self.latest_thermal_detection: ThermalTargetDetection | None = None
         self.latest_visible_detection: VisibleTargetDetection | None = None
         self.latest_transform_estimate: CalibrationTransformEstimate | None = None
@@ -132,11 +175,24 @@ class ThermalVisibleCalibrationState:
         self.matched_samples = deque(maxlen=DEFAULT_CALIBRATION_HISTORY_SIZE)
         self.thermal_detections = deque(maxlen=DEFAULT_CALIBRATION_HISTORY_SIZE)
         self.visible_detections = deque(maxlen=DEFAULT_CALIBRATION_HISTORY_SIZE)
-        self.matched_thermal_keys: set[str] = set()
-        self.matched_visible_keys: set[str] = set()
+        self.consumed_thermal_keys: set[str] = set()
+        self.consumed_visible_keys: set[str] = set()
+        self.rejected_sample_count = 0
+        self.rejected_sample_reason_counts: Counter[str] = Counter()
+        self.recent_rejected_samples = deque(maxlen=20)
+        self.solve_attempt_count = 0
+        self.solve_success_count = 0
+        self.solve_in_progress = False
 
     def update_thermal_detection(self, detection: ThermalTargetDetection) -> None:
         with self.lock:
+            if (
+                self.thermal_source_session_id is not None
+                and self.thermal_source_session_id != detection.source_session_id
+            ):
+                self._reset_matching_history_locked(
+                    "Thermal source session changed; collecting fresh calibration samples."
+                )
             self.latest_thermal_detection = detection
             self.thermal_source_session_id = detection.source_session_id
             self.thermal_source_state = "live"
@@ -145,9 +201,17 @@ class ThermalVisibleCalibrationState:
             self.updated_at_ms = int(time.time() * 1000)
             self._match_detection_locked()
             self._update_transform_locked()
+            self._refresh_calibration_state_locked()
 
     def update_visible_detection(self, detection: VisibleTargetDetection) -> None:
         with self.lock:
+            if (
+                self.visible_source_session_id is not None
+                and self.visible_source_session_id != detection.source_session_id
+            ):
+                self._reset_matching_history_locked(
+                    "Visible preview session changed; collecting fresh calibration samples."
+                )
             self.latest_visible_detection = detection
             self.visible_source_session_id = detection.source_session_id
             self.visible_source_state = "live"
@@ -156,6 +220,7 @@ class ThermalVisibleCalibrationState:
             self.updated_at_ms = int(time.time() * 1000)
             self._match_detection_locked()
             self._update_transform_locked()
+            self._refresh_calibration_state_locked()
 
     def update_visible_source_live(
         self,
@@ -164,41 +229,74 @@ class ThermalVisibleCalibrationState:
         note: str,
     ) -> None:
         with self.lock:
+            if (
+                source_session_id is not None
+                and self.visible_source_session_id is not None
+                and self.visible_source_session_id != source_session_id
+            ):
+                self._reset_matching_history_locked(
+                    "Visible preview session changed; collecting fresh calibration samples."
+                )
             self.visible_source_state = "live"
             self.visible_source_note = note
             if source_session_id:
                 self.visible_source_session_id = source_session_id
             self.updated_at_ms = int(time.time() * 1000)
+            self._refresh_calibration_state_locked()
 
     def update_visible_source_waiting(self, note: str) -> None:
         with self.lock:
             self.visible_source_state = "waiting_for_preview_publisher"
             self.visible_source_note = note
+            self.visible_source_session_id = None
+            self.latest_visible_detection = None
             self.updated_at_ms = int(time.time() * 1000)
+            self._refresh_calibration_state_locked()
+
+    def update_thermal_source_live(
+        self,
+        *,
+        source_session_id: str | None,
+        note: str,
+    ) -> None:
+        with self.lock:
+            self.thermal_source_state = "live"
+            self.thermal_source_note = note
+            if source_session_id:
+                self.thermal_source_session_id = source_session_id
+            self.updated_at_ms = int(time.time() * 1000)
+            self._refresh_calibration_state_locked()
 
     def update_thermal_source_waiting(self, note: str) -> None:
         with self.lock:
             self.thermal_source_state = "waiting_for_thermal_frame"
             self.thermal_source_note = note
+            self.thermal_source_session_id = None
             self.updated_at_ms = int(time.time() * 1000)
+            self._refresh_calibration_state_locked()
 
     def update_error(self, message: str) -> None:
         with self.lock:
             self.last_error = message
             self.updated_at_ms = int(time.time() * 1000)
+            self._refresh_calibration_state_locked()
 
     def clear_error(self) -> None:
         with self.lock:
             self.last_error = None
             self.updated_at_ms = int(time.time() * 1000)
+            self._refresh_calibration_state_locked()
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
+            sample_quality = self._build_sample_quality_summary_locked()
             return {
                 "serviceSessionId": self.service_session_id,
                 "updatedAtMs": self.updated_at_ms,
                 "visibleEye": self.visible_eye,
                 "matchWindowMs": self.match_window_ms,
+                "calibrationState": self.calibration_state,
+                "calibrationStateNote": self.calibration_state_note,
                 "thermalSourceState": self.thermal_source_state,
                 "thermalSourceNote": self.thermal_source_note,
                 "visibleSourceState": self.visible_source_state,
@@ -214,6 +312,12 @@ class ThermalVisibleCalibrationState:
                 if self.latest_transform_estimate is not None
                 else None,
                 "matchedSampleCount": len(self.matched_samples),
+                "rejectedSampleCount": self.rejected_sample_count,
+                "rejectedSamplesByReason": dict(self.rejected_sample_reason_counts),
+                "recentRejectedSamples": list(self.recent_rejected_samples)[-10:],
+                "solveAttemptCount": self.solve_attempt_count,
+                "solveSuccessCount": self.solve_success_count,
+                "sampleQuality": sample_quality,
                 "recentMatchedSamples": [sample.to_dict() for sample in list(self.matched_samples)[-10:]],
                 "thermalDetectionCount": len(self.thermal_detections),
                 "visibleDetectionCount": len(self.visible_detections),
@@ -228,13 +332,13 @@ class ThermalVisibleCalibrationState:
             return
 
         latest_thermal = thermal_candidates[-1]
-        if self._thermal_key(latest_thermal) not in self.matched_thermal_keys:
+        if self._thermal_key(latest_thermal) not in self.consumed_thermal_keys:
             visible_match = self._find_best_visible_match_locked(latest_thermal)
             if visible_match is not None:
                 self._record_match_locked(latest_thermal, visible_match)
 
         latest_visible = visible_candidates[-1]
-        if self._visible_key(latest_visible) not in self.matched_visible_keys:
+        if self._visible_key(latest_visible) not in self.consumed_visible_keys:
             thermal_match = self._find_best_thermal_match_locked(latest_visible)
             if thermal_match is not None:
                 self._record_match_locked(thermal_match, latest_visible)
@@ -246,7 +350,7 @@ class ThermalVisibleCalibrationState:
         best_match: VisibleTargetDetection | None = None
         best_delta_ms: float | None = None
         for visible_detection in self.visible_detections:
-            if self._visible_key(visible_detection) in self.matched_visible_keys:
+            if self._visible_key(visible_detection) in self.consumed_visible_keys:
                 continue
             delta_ms = abs(
                 thermal_detection.monotonic_timestamp_ns
@@ -266,7 +370,7 @@ class ThermalVisibleCalibrationState:
         best_match: ThermalTargetDetection | None = None
         best_delta_ms: float | None = None
         for thermal_detection in self.thermal_detections:
-            if self._thermal_key(thermal_detection) in self.matched_thermal_keys:
+            if self._thermal_key(thermal_detection) in self.consumed_thermal_keys:
                 continue
             delta_ms = abs(
                 thermal_detection.monotonic_timestamp_ns
@@ -286,9 +390,34 @@ class ThermalVisibleCalibrationState:
     ) -> None:
         thermal_key = self._thermal_key(thermal_detection)
         visible_key = self._visible_key(visible_detection)
-        if thermal_key in self.matched_thermal_keys or visible_key in self.matched_visible_keys:
+        if thermal_key in self.consumed_thermal_keys or visible_key in self.consumed_visible_keys:
             return
 
+        time_delta_ms = round(
+            abs(
+                thermal_detection.monotonic_timestamp_ns
+                - visible_detection.monotonic_timestamp_ns
+            )
+            / 1_000_000.0,
+            2,
+        )
+        previous_sample = self.matched_samples[-1] if self.matched_samples else None
+        thermal_step_px = (
+            hypot(
+                thermal_detection.centroid_x - previous_sample.thermal_centroid_x,
+                thermal_detection.centroid_y - previous_sample.thermal_centroid_y,
+            )
+            if previous_sample is not None
+            else None
+        )
+        visible_step_px = (
+            hypot(
+                visible_detection.centroid_x - previous_sample.visible_centroid_x,
+                visible_detection.centroid_y - previous_sample.visible_centroid_y,
+            )
+            if previous_sample is not None
+            else None
+        )
         match = MatchedCalibrationSample(
             thermal_source_session_id=thermal_detection.source_session_id,
             thermal_frame_index=thermal_detection.frame_index,
@@ -296,27 +425,44 @@ class ThermalVisibleCalibrationState:
             visible_frame_id=visible_detection.frame_id,
             thermal_monotonic_timestamp_ns=thermal_detection.monotonic_timestamp_ns,
             visible_monotonic_timestamp_ns=visible_detection.monotonic_timestamp_ns,
-            time_delta_ms=round(
-                abs(
-                    thermal_detection.monotonic_timestamp_ns
-                    - visible_detection.monotonic_timestamp_ns
-                )
-                / 1_000_000.0,
-                2,
-            ),
+            time_delta_ms=time_delta_ms,
+            thermal_confidence=thermal_detection.confidence,
+            visible_confidence=visible_detection.confidence,
             thermal_centroid_x=thermal_detection.centroid_x,
             thermal_centroid_y=thermal_detection.centroid_y,
             visible_centroid_x=visible_detection.centroid_x,
             visible_centroid_y=visible_detection.centroid_y,
+            thermal_step_from_previous_px=(
+                round(thermal_step_px, 3) if thermal_step_px is not None else None
+            ),
+            visible_step_from_previous_px=(
+                round(visible_step_px, 3) if visible_step_px is not None else None
+            ),
         )
+        self.consumed_thermal_keys.add(thermal_key)
+        self.consumed_visible_keys.add(visible_key)
+
+        accepted, reason = self._accept_candidate_match_locked(
+            thermal_detection=thermal_detection,
+            visible_detection=visible_detection,
+            candidate=match,
+        )
+        if not accepted:
+            self._record_rejected_sample_locked(
+                reason=reason or "rejected",
+                candidate=match,
+            )
+            return
+
         self.matched_samples.append(match)
-        self.matched_thermal_keys.add(thermal_key)
-        self.matched_visible_keys.add(visible_key)
 
     def _update_transform_locked(self) -> None:
         if len(self.matched_samples) < DEFAULT_TRANSFORM_MIN_MATCH_COUNT:
+            self.solve_in_progress = False
             return
 
+        self.solve_in_progress = True
+        self.solve_attempt_count += 1
         thermal_points = np.array(
             [
                 [sample.thermal_centroid_x, sample.thermal_centroid_y]
@@ -331,6 +477,79 @@ class ThermalVisibleCalibrationState:
             ],
             dtype=np.float64,
         )
+        thermal_spread_px = _compute_point_spread_px(thermal_points)
+        visible_spread_px = _compute_point_spread_px(visible_points)
+        average_time_delta_ms = float(
+            np.mean([sample.time_delta_ms for sample in self.matched_samples])
+        )
+        max_time_delta_ms = float(
+            max(sample.time_delta_ms for sample in self.matched_samples)
+        )
+        latest_visible_detection = self.latest_visible_detection
+
+        if thermal_spread_px < DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX:
+            self.latest_transform_estimate = CalibrationTransformEstimate(
+                model="isotropic_scale_plus_translation",
+                computed_at_monotonic_ns=time.monotonic_ns(),
+                matched_sample_count=len(self.matched_samples),
+                offset_x=None,
+                offset_y=None,
+                scale=None,
+                confidence=0.0,
+                residual_rmse_px=None,
+                thermal_spread_px=round(thermal_spread_px, 3),
+                visible_spread_px=round(visible_spread_px, 3),
+                average_time_delta_ms=round(average_time_delta_ms, 2),
+                max_time_delta_ms=round(max_time_delta_ms, 2),
+                match_window_ms=self.match_window_ms,
+                visible_eye=self.visible_eye,
+                service_session_id=self.service_session_id,
+                thermal_source_session_id=self.thermal_source_session_id,
+                visible_source_session_id=self.visible_source_session_id,
+                visible_monotonic_timestamp_source=(
+                    latest_visible_detection.monotonic_timestamp_source
+                    if latest_visible_detection is not None
+                    else "unavailable"
+                ),
+                solve_valid=False,
+                published=False,
+                result_state="low_confidence",
+                reason="thermal_spread_too_small",
+            )
+            self.solve_in_progress = False
+            return
+        if visible_spread_px < DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX:
+            self.latest_transform_estimate = CalibrationTransformEstimate(
+                model="isotropic_scale_plus_translation",
+                computed_at_monotonic_ns=time.monotonic_ns(),
+                matched_sample_count=len(self.matched_samples),
+                offset_x=None,
+                offset_y=None,
+                scale=None,
+                confidence=0.0,
+                residual_rmse_px=None,
+                thermal_spread_px=round(thermal_spread_px, 3),
+                visible_spread_px=round(visible_spread_px, 3),
+                average_time_delta_ms=round(average_time_delta_ms, 2),
+                max_time_delta_ms=round(max_time_delta_ms, 2),
+                match_window_ms=self.match_window_ms,
+                visible_eye=self.visible_eye,
+                service_session_id=self.service_session_id,
+                thermal_source_session_id=self.thermal_source_session_id,
+                visible_source_session_id=self.visible_source_session_id,
+                visible_monotonic_timestamp_source=(
+                    latest_visible_detection.monotonic_timestamp_source
+                    if latest_visible_detection is not None
+                    else "unavailable"
+                ),
+                solve_valid=False,
+                published=False,
+                result_state="low_confidence",
+                reason="visible_spread_too_small",
+            )
+            self.solve_in_progress = False
+            return
+
         design_matrix_rows: list[list[float]] = []
         observation_values: list[float] = []
         for thermal_point, visible_point in zip(thermal_points, visible_points):
@@ -356,27 +575,57 @@ class ThermalVisibleCalibrationState:
         residual_rmse_px = float(
             np.sqrt(np.mean(np.sum(np.square(residuals), axis=1)))
         )
-        thermal_spread_px = _compute_point_spread_px(thermal_points)
-        visible_spread_px = _compute_point_spread_px(visible_points)
         confidence = _compute_transform_confidence(
             matched_sample_count=len(self.matched_samples),
             thermal_spread_px=thermal_spread_px,
             visible_spread_px=visible_spread_px,
             residual_rmse_px=residual_rmse_px,
+            average_time_delta_ms=average_time_delta_ms,
         )
-
-        latest_visible_detection = self.latest_visible_detection
+        solve_rejection_reason = _validate_transform_solution(
+            scale=scale,
+            offset_x=offset_x,
+            offset_y=offset_y,
+            residual_rmse_px=residual_rmse_px,
+            visible_width=(
+                latest_visible_detection.image_width
+                if latest_visible_detection is not None
+                else None
+            ),
+            visible_height=(
+                latest_visible_detection.image_height
+                if latest_visible_detection is not None
+                else None
+            ),
+        )
+        published = solve_rejection_reason is None
+        result_state = (
+            "result_ready"
+            if published and confidence >= DEFAULT_RESULT_READY_CONFIDENCE
+            else "low_confidence"
+        )
+        reason = (
+            solve_rejection_reason
+            if solve_rejection_reason is not None
+            else (
+                None
+                if result_state == "result_ready"
+                else "confidence_below_ready_threshold"
+            )
+        )
         self.latest_transform_estimate = CalibrationTransformEstimate(
             model="isotropic_scale_plus_translation",
             computed_at_monotonic_ns=time.monotonic_ns(),
             matched_sample_count=len(self.matched_samples),
-            offset_x=round(offset_x, 3),
-            offset_y=round(offset_y, 3),
-            scale=round(scale, 6),
+            offset_x=round(offset_x, 3) if published else None,
+            offset_y=round(offset_y, 3) if published else None,
+            scale=round(scale, 6) if published else None,
             confidence=round(confidence, 3),
             residual_rmse_px=round(residual_rmse_px, 3),
             thermal_spread_px=round(thermal_spread_px, 3),
             visible_spread_px=round(visible_spread_px, 3),
+            average_time_delta_ms=round(average_time_delta_ms, 2),
+            max_time_delta_ms=round(max_time_delta_ms, 2),
             match_window_ms=self.match_window_ms,
             visible_eye=self.visible_eye,
             service_session_id=self.service_session_id,
@@ -387,7 +636,14 @@ class ThermalVisibleCalibrationState:
                 if latest_visible_detection is not None
                 else "unavailable"
             ),
+            solve_valid=solve_rejection_reason is None,
+            published=published,
+            result_state=result_state,
+            reason=reason,
         )
+        if solve_rejection_reason is None:
+            self.solve_success_count += 1
+        self.solve_in_progress = False
 
     @staticmethod
     def _thermal_key(detection: ThermalTargetDetection) -> str:
@@ -397,12 +653,216 @@ class ThermalVisibleCalibrationState:
     def _visible_key(detection: VisibleTargetDetection) -> str:
         return f"{detection.source_session_id}:{detection.eye}:{detection.frame_id}"
 
+    def _accept_candidate_match_locked(
+        self,
+        *,
+        thermal_detection: ThermalTargetDetection,
+        visible_detection: VisibleTargetDetection,
+        candidate: MatchedCalibrationSample,
+    ) -> tuple[bool, str | None]:
+        if candidate.time_delta_ms > DEFAULT_ACCEPTED_MATCH_WINDOW_MS:
+            return False, "time_delta_too_large"
+        if thermal_detection.confidence < 0.30:
+            return False, "thermal_target_low_confidence"
+        if visible_detection.confidence < 0.15:
+            return False, "visible_target_low_confidence"
+        if thermal_detection.contrast_celsius < DEFAULT_THERMAL_MIN_CONTRAST_C:
+            return False, "thermal_target_not_distinct"
+        if (
+            thermal_detection.motion_delta_celsius is not None
+            and thermal_detection.motion_delta_celsius < DEFAULT_THERMAL_MIN_MOTION_DELTA_C
+        ):
+            return False, "thermal_target_static"
+        if thermal_detection.area_ratio > DEFAULT_THERMAL_MAX_BLOB_AREA_RATIO:
+            return False, "thermal_target_too_broad"
+        if visible_detection.mean_delta < DEFAULT_VISIBLE_MIN_MEAN_DELTA:
+            return False, "visible_motion_too_weak"
+        if visible_detection.area_ratio > DEFAULT_VISIBLE_MAX_BLOB_AREA_RATIO:
+            return False, "visible_motion_too_broad"
+        if visible_detection.compactness < DEFAULT_VISIBLE_MIN_COMPACTNESS:
+            return False, "visible_motion_too_diffuse"
+        if (
+            candidate.thermal_step_from_previous_px is not None
+            and candidate.thermal_step_from_previous_px < DEFAULT_MIN_ACCEPTED_THERMAL_STEP_PX
+        ):
+            return False, "insufficient_thermal_motion"
+        if (
+            candidate.visible_step_from_previous_px is not None
+            and candidate.visible_step_from_previous_px < DEFAULT_MIN_ACCEPTED_VISIBLE_STEP_PX
+        ):
+            return False, "insufficient_visible_motion"
+        return True, None
+
+    def _record_rejected_sample_locked(
+        self,
+        *,
+        reason: str,
+        candidate: MatchedCalibrationSample,
+    ) -> None:
+        self.rejected_sample_count += 1
+        self.rejected_sample_reason_counts[reason] += 1
+        self.recent_rejected_samples.append(
+            {
+                "reason": reason,
+                "timeDeltaMs": candidate.time_delta_ms,
+                "thermalFrameIndex": candidate.thermal_frame_index,
+                "visibleFrameId": candidate.visible_frame_id,
+                "thermalStepPx": candidate.thermal_step_from_previous_px,
+                "visibleStepPx": candidate.visible_step_from_previous_px,
+            }
+        )
+
+    def _reset_matching_history_locked(self, note: str) -> None:
+        self.latest_visible_detection = None
+        self.latest_transform_estimate = None
+        self.matched_samples.clear()
+        self.thermal_detections.clear()
+        self.visible_detections.clear()
+        self.consumed_thermal_keys.clear()
+        self.consumed_visible_keys.clear()
+        self.rejected_sample_count = 0
+        self.rejected_sample_reason_counts.clear()
+        self.recent_rejected_samples.clear()
+        self.solve_attempt_count = 0
+        self.solve_success_count = 0
+        self.solve_in_progress = False
+        self.calibration_state_note = note
+
+    def _build_sample_quality_summary_locked(self) -> dict[str, Any]:
+        accepted_samples = list(self.matched_samples)
+        if accepted_samples:
+            thermal_points = np.asarray(
+                [
+                    [sample.thermal_centroid_x, sample.thermal_centroid_y]
+                    for sample in accepted_samples
+                ],
+                dtype=np.float64,
+            )
+            visible_points = np.asarray(
+                [
+                    [sample.visible_centroid_x, sample.visible_centroid_y]
+                    for sample in accepted_samples
+                ],
+                dtype=np.float64,
+            )
+            thermal_spread_px = _compute_point_spread_px(thermal_points)
+            visible_spread_px = _compute_point_spread_px(visible_points)
+            average_time_delta_ms = float(
+                np.mean([sample.time_delta_ms for sample in accepted_samples])
+            )
+            max_time_delta_ms = float(max(sample.time_delta_ms for sample in accepted_samples))
+            latest_sample = accepted_samples[-1]
+        else:
+            thermal_spread_px = 0.0
+            visible_spread_px = 0.0
+            average_time_delta_ms = 0.0
+            max_time_delta_ms = 0.0
+            latest_sample = None
+        return {
+            "acceptedSampleCount": len(accepted_samples),
+            "rejectedSampleCount": self.rejected_sample_count,
+            "rejectedSamplesByReason": dict(self.rejected_sample_reason_counts),
+            "averageAcceptedTimeDeltaMs": (
+                round(average_time_delta_ms, 2) if accepted_samples else None
+            ),
+            "maxAcceptedTimeDeltaMs": (
+                round(max_time_delta_ms, 2) if accepted_samples else None
+            ),
+            "thermalSpreadPx": round(thermal_spread_px, 3),
+            "visibleSpreadPx": round(visible_spread_px, 3),
+            "minimumRequiredSampleCount": DEFAULT_TRANSFORM_MIN_MATCH_COUNT,
+            "minimumThermalSpreadPx": DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX,
+            "minimumVisibleSpreadPx": DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX,
+            "latestAcceptedThermalStepPx": (
+                latest_sample.thermal_step_from_previous_px if latest_sample is not None else None
+            ),
+            "latestAcceptedVisibleStepPx": (
+                latest_sample.visible_step_from_previous_px if latest_sample is not None else None
+            ),
+        }
+
+    def _refresh_calibration_state_locked(self) -> None:
+        if self.last_error is not None:
+            self.calibration_state = "failed"
+            self.calibration_state_note = self.last_error
+            return
+        if self.visible_source_state != "live":
+            self.calibration_state = "waiting_for_visible_source"
+            self.calibration_state_note = self.visible_source_note
+            return
+        if self.thermal_source_state != "live":
+            self.calibration_state = "failed"
+            self.calibration_state_note = self.thermal_source_note
+            return
+        if self.solve_in_progress:
+            self.calibration_state = "solving"
+            self.calibration_state_note = "Evaluating accepted calibration samples."
+            return
+
+        transform = self.latest_transform_estimate
+        if transform is not None and transform.result_state in {"result_ready", "low_confidence"}:
+            self.calibration_state = transform.result_state
+            self.calibration_state_note = (
+                transform.reason
+                if transform.reason is not None
+                else (
+                    "Calibration result is ready."
+                    if transform.result_state == "result_ready"
+                    else "Latest calibration result is low confidence."
+                )
+            )
+            return
+
+        accepted_sample_count = len(self.matched_samples)
+        if accepted_sample_count == 0:
+            self.calibration_state = "waiting_for_motion"
+            self.calibration_state_note = self._build_waiting_for_motion_note_locked()
+            return
+
+        self.calibration_state = "collecting_samples"
+        sample_quality = self._build_sample_quality_summary_locked()
+        if accepted_sample_count < DEFAULT_TRANSFORM_MIN_MATCH_COUNT:
+            self.calibration_state_note = (
+                f"Accepted {accepted_sample_count}/{DEFAULT_TRANSFORM_MIN_MATCH_COUNT} "
+                "quality-matched samples; keep moving the warm target."
+            )
+            return
+        if sample_quality["thermalSpreadPx"] < DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX:
+            self.calibration_state_note = (
+                "Accepted samples do not span enough thermal motion yet; move the warm "
+                "target through more of the overlapping field of view."
+            )
+            return
+        if sample_quality["visibleSpreadPx"] < DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX:
+            self.calibration_state_note = (
+                "Accepted samples do not span enough visible motion yet; move the "
+                "target through more of the overlapping field of view."
+            )
+            return
+        self.calibration_state_note = "Accepted samples are present; solver is waiting for a fresh solve cycle."
+
+    def _build_waiting_for_motion_note_locked(self) -> str:
+        if self.latest_visible_detection is None:
+            if self.rejected_sample_reason_counts:
+                top_reason, _count = self.rejected_sample_reason_counts.most_common(1)[0]
+                return (
+                    "Visible preview source is live, but accepted motion has not been "
+                    f"found yet ({_format_sample_rejection_reason(top_reason)})."
+                )
+            return (
+                "Visible preview source is live; wave a warm hand or fingertip through "
+                "the overlapping thermal and visible field of view."
+            )
+        return "Waiting for a distinct moving hot target that matches the visible motion track."
+
 
 class ThermalCalibrationClient:
     def __init__(self, *, base_url: str) -> None:
         self.base_url = base_url.rstrip("/")
         self.last_seen_source_session_id: str | None = None
         self.last_seen_frame_index: int | None = None
+        self.previous_raw_words: np.ndarray | None = None
+        self.previous_detection: ThermalTargetDetection | None = None
 
     def read_latest_detection(self) -> ThermalTargetDetection | None:
         response = urllib.request.urlopen(
@@ -426,6 +886,9 @@ class ThermalCalibrationClient:
         raw_height = _parse_required_int_header(raw_headers, "X-Thermal-Raw-Height")
         if source_session_id is None:
             raise RuntimeError("Thermal raw endpoint is missing X-Thermal-Service-Session-Id.")
+        if source_session_id != self.last_seen_source_session_id:
+            self.previous_raw_words = None
+            self.previous_detection = None
         if (
             source_session_id == self.last_seen_source_session_id
             and frame_index == self.last_seen_frame_index
@@ -445,10 +908,14 @@ class ThermalCalibrationClient:
             frame_index=frame_index,
             timestamp_ms=timestamp_ms,
             monotonic_timestamp_ns=monotonic_timestamp_ns,
+            previous_raw_words=self.previous_raw_words,
+            previous_detection=self.previous_detection,
         )
+        self.last_seen_source_session_id = source_session_id
+        self.last_seen_frame_index = frame_index
+        self.previous_raw_words = raw_words.copy()
         if detection is not None:
-            self.last_seen_source_session_id = source_session_id
-            self.last_seen_frame_index = frame_index
+            self.previous_detection = detection
         return detection
 
 
@@ -459,6 +926,7 @@ class VisibleCalibrationClient:
         self.last_source_discovery_at_ms = 0
         self.latest_runtime_config: PreviewPublisherRuntimeConfig | None = None
         self.previous_gray_small: np.ndarray | None = None
+        self.previous_detection: VisibleTargetDetection | None = None
 
     def close(self) -> None:
         self.shared_memory_reader.close()
@@ -471,10 +939,14 @@ class VisibleCalibrationClient:
         return detect_visible_target_from_preview_frame(
             frame,
             previous_gray_small=self.previous_gray_small,
+            previous_detection=self.previous_detection,
         )
 
     def update_previous_gray_small(self, gray_small: np.ndarray | None) -> None:
         self.previous_gray_small = gray_small
+
+    def update_previous_detection(self, detection: VisibleTargetDetection | None) -> None:
+        self.previous_detection = detection
 
     def _refresh_runtime_config_if_needed(self) -> None:
         now_ms = int(time.time() * 1000)
@@ -484,7 +956,11 @@ class VisibleCalibrationClient:
             < DEFAULT_VISIBLE_SOURCE_DISCOVERY_INTERVAL_MS
         ):
             return
-        self.latest_runtime_config = discover_preview_publisher_runtime()
+        next_runtime_config = discover_preview_publisher_runtime()
+        if next_runtime_config != self.latest_runtime_config:
+            self.previous_gray_small = None
+            self.previous_detection = None
+        self.latest_runtime_config = next_runtime_config
         self.last_source_discovery_at_ms = now_ms
         self.shared_memory_reader.update_runtime_config(self.latest_runtime_config)
 
@@ -511,6 +987,8 @@ def detect_hot_target_from_raw_words(
     frame_index: int,
     timestamp_ms: int,
     monotonic_timestamp_ns: int,
+    previous_raw_words: np.ndarray | None = None,
+    previous_detection: ThermalTargetDetection | None = None,
 ) -> ThermalTargetDetection | None:
     if raw_words.ndim != 2:
         return None
@@ -518,7 +996,12 @@ def detect_hot_target_from_raw_words(
     raw_words_f32 = raw_words.astype(np.float32)
     blurred_words = cv2.GaussianBlur(raw_words_f32, (9, 9), 0)
     max_word = float(blurred_words.max())
-    percentile_word = float(np.percentile(blurred_words, 99.5))
+    median_word = float(np.median(blurred_words))
+    contrast_celsius = (max_word - median_word) / RAW_WORD_TO_CELSIUS_SCALE
+    if contrast_celsius < DEFAULT_THERMAL_MIN_CONTRAST_C:
+        return None
+
+    percentile_word = float(np.percentile(blurred_words, 99.2))
     threshold_word = max(
         percentile_word,
         max_word - (DEFAULT_THERMAL_THRESHOLD_DELTA_C * RAW_WORD_TO_CELSIUS_SCALE),
@@ -527,23 +1010,51 @@ def detect_hot_target_from_raw_words(
     hot_mask = cv2.morphologyEx(hot_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     hot_mask = cv2.dilate(hot_mask, np.ones((3, 3), np.uint8), iterations=1)
 
-    component_count, labels, stats, _ = cv2.connectedComponentsWithStats(hot_mask, 8)
+    delta_words: np.ndarray | None = None
+    motion_delta_celsius: float | None = None
+    candidate_mask = hot_mask
+    if previous_raw_words is not None and previous_raw_words.shape == raw_words.shape:
+        previous_blurred_words = cv2.GaussianBlur(
+            previous_raw_words.astype(np.float32),
+            (9, 9),
+            0,
+        )
+        delta_words = cv2.absdiff(blurred_words, previous_blurred_words)
+        motion_threshold_word = max(
+            float(np.percentile(delta_words, 99.5)),
+            DEFAULT_THERMAL_MIN_MOTION_DELTA_C * RAW_WORD_TO_CELSIUS_SCALE,
+        )
+        motion_mask = (delta_words >= motion_threshold_word).astype(np.uint8)
+        motion_mask = cv2.morphologyEx(
+            motion_mask,
+            cv2.MORPH_OPEN,
+            np.ones((3, 3), np.uint8),
+        )
+        motion_mask = cv2.dilate(motion_mask, np.ones((3, 3), np.uint8), iterations=1)
+        moving_hot_mask = cv2.bitwise_and(hot_mask, motion_mask)
+        if np.count_nonzero(moving_hot_mask) >= DEFAULT_THERMAL_MIN_BLOB_AREA_PX:
+            candidate_mask = moving_hot_mask
+
+    component_count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate_mask, 8)
     if component_count <= 1:
         return None
 
-    hottest_y, hottest_x = np.unravel_index(int(np.argmax(blurred_words)), blurred_words.shape)
-    selected_label = int(labels[hottest_y, hottest_x])
-    if selected_label == 0:
-        selected_label = _resolve_largest_component_label(
-            stats,
-            minimum_area_px=DEFAULT_THERMAL_MIN_BLOB_AREA_PX,
-        )
+    selected_label = _resolve_best_thermal_component_label(
+        labels=labels,
+        stats=stats,
+        blurred_words=blurred_words,
+        delta_words=delta_words,
+        previous_detection=previous_detection,
+    )
     if selected_label <= 0:
         return None
 
     component_mask = labels == selected_label
     blob_area_px = int(np.count_nonzero(component_mask))
     if blob_area_px < DEFAULT_THERMAL_MIN_BLOB_AREA_PX:
+        return None
+    area_ratio = blob_area_px / float(raw_words.shape[0] * raw_words.shape[1])
+    if area_ratio > DEFAULT_THERMAL_MAX_BLOB_AREA_RATIO:
         return None
 
     weights = blurred_words * component_mask.astype(np.float32)
@@ -553,14 +1064,31 @@ def detect_hot_target_from_raw_words(
 
     centroid_x = float(moments["m10"] / moments["m00"])
     centroid_y = float(moments["m01"] / moments["m00"])
-    min_word = float(np.median(raw_words_f32))
+    component_motion_delta_words = (
+        float(np.max(delta_words[component_mask])) if delta_words is not None else None
+    )
+    if component_motion_delta_words is not None:
+        motion_delta_celsius = component_motion_delta_words / RAW_WORD_TO_CELSIUS_SCALE
+        if motion_delta_celsius < DEFAULT_THERMAL_MIN_MOTION_DELTA_C:
+            return None
+
     max_celsius = (max_word / RAW_WORD_TO_CELSIUS_SCALE) - RAW_WORD_TO_CELSIUS_OFFSET
     confidence = _clamp_confidence(
         min(
             1.0,
-            ((max_word - min_word) / 256.0) * min(1.0, blob_area_px / 150.0),
+            (contrast_celsius / 6.0)
+            * min(1.0, blob_area_px / 150.0)
+            * (
+                1.0
+                if motion_delta_celsius is None
+                else min(1.0, motion_delta_celsius / 2.0)
+            ),
         )
     )
+    bbox_x = int(stats[selected_label, cv2.CC_STAT_LEFT])
+    bbox_y = int(stats[selected_label, cv2.CC_STAT_TOP])
+    bbox_width = int(stats[selected_label, cv2.CC_STAT_WIDTH])
+    bbox_height = int(stats[selected_label, cv2.CC_STAT_HEIGHT])
 
     return ThermalTargetDetection(
         source_session_id=source_session_id,
@@ -572,8 +1100,17 @@ def detect_hot_target_from_raw_words(
         image_width=int(raw_words.shape[1]),
         image_height=int(raw_words.shape[0]),
         blob_area_px=blob_area_px,
+        area_ratio=round(area_ratio, 6),
+        bbox_x=bbox_x,
+        bbox_y=bbox_y,
+        bbox_width=bbox_width,
+        bbox_height=bbox_height,
         max_word=int(round(max_word)),
         max_celsius=round(max_celsius, 3),
+        contrast_celsius=round(contrast_celsius, 3),
+        motion_delta_celsius=(
+            round(motion_delta_celsius, 3) if motion_delta_celsius is not None else None
+        ),
         confidence=round(confidence, 3),
     )
 
@@ -582,6 +1119,7 @@ def detect_visible_target_from_preview_frame(
     frame: PreviewSharedMemoryFrame,
     *,
     previous_gray_small: np.ndarray | None,
+    previous_detection: VisibleTargetDetection | None = None,
 ) -> VisibleTargetDetection | None:
     gray = cv2.cvtColor(frame.image_bgr, cv2.COLOR_BGR2GRAY)
     resize_scale = 0.5 if gray.shape[1] >= 640 else 1.0
@@ -602,7 +1140,7 @@ def detect_visible_target_from_preview_frame(
         return None
 
     delta = cv2.absdiff(gray_small, previous_gray_small)
-    _, motion_mask = cv2.threshold(delta, 20, 255, cv2.THRESH_BINARY)
+    _, motion_mask = cv2.threshold(delta, 18, 255, cv2.THRESH_BINARY)
     motion_mask = cv2.morphologyEx(
         motion_mask,
         cv2.MORPH_OPEN,
@@ -614,9 +1152,12 @@ def detect_visible_target_from_preview_frame(
     if component_count <= 1:
         return None
 
-    selected_label = _resolve_largest_component_label(
-        stats,
-        minimum_area_px=DEFAULT_VISIBLE_MIN_MOTION_AREA_PX,
+    selected_label = _resolve_best_visible_component_label(
+        labels=labels,
+        stats=stats,
+        delta=delta,
+        previous_detection=previous_detection,
+        resize_scale=resize_scale,
     )
     if selected_label <= 0:
         return None
@@ -624,6 +1165,9 @@ def detect_visible_target_from_preview_frame(
     component_mask = labels == selected_label
     blob_area_px = int(np.count_nonzero(component_mask))
     if blob_area_px < DEFAULT_VISIBLE_MIN_MOTION_AREA_PX:
+        return None
+    area_ratio = blob_area_px / float(gray_small.shape[0] * gray_small.shape[1])
+    if area_ratio > DEFAULT_VISIBLE_MAX_BLOB_AREA_RATIO:
         return None
 
     weights = delta.astype(np.float32) * component_mask.astype(np.float32)
@@ -635,10 +1179,24 @@ def detect_visible_target_from_preview_frame(
     centroid_y_small = float(moments["m01"] / moments["m00"])
     centroid_x = centroid_x_small / resize_scale
     centroid_y = centroid_y_small / resize_scale
+    bbox_x_small = int(stats[selected_label, cv2.CC_STAT_LEFT])
+    bbox_y_small = int(stats[selected_label, cv2.CC_STAT_TOP])
+    bbox_width_small = int(stats[selected_label, cv2.CC_STAT_WIDTH])
+    bbox_height_small = int(stats[selected_label, cv2.CC_STAT_HEIGHT])
+    bbox_area = max(1, bbox_width_small * bbox_height_small)
+    compactness = blob_area_px / float(bbox_area)
+    mean_delta = float(np.mean(delta[component_mask]))
+    max_delta = float(np.max(delta[component_mask]))
+    if mean_delta < DEFAULT_VISIBLE_MIN_MEAN_DELTA:
+        return None
+    if compactness < DEFAULT_VISIBLE_MIN_COMPACTNESS:
+        return None
     confidence = _clamp_confidence(
         min(
             1.0,
-            (float(delta.max()) / 255.0) * min(1.0, blob_area_px / 1200.0),
+            (max_delta / 255.0)
+            * min(1.0, blob_area_px / 1200.0)
+            * min(1.0, compactness / 0.35),
         )
     )
     return VisibleTargetDetection(
@@ -654,22 +1212,33 @@ def detect_visible_target_from_preview_frame(
         image_width=frame.image_width,
         image_height=frame.image_height,
         blob_area_px=blob_area_px,
+        area_ratio=round(area_ratio, 6),
+        bbox_x=int(round(bbox_x_small / resize_scale)),
+        bbox_y=int(round(bbox_y_small / resize_scale)),
+        bbox_width=int(round(bbox_width_small / resize_scale)),
+        bbox_height=int(round(bbox_height_small / resize_scale)),
+        mean_delta=round(mean_delta, 3),
+        max_delta=round(max_delta, 3),
+        compactness=round(compactness, 3),
         confidence=round(confidence, 3),
     )
 
 
 def build_calibration_health_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
     transform = snapshot.get("latestTransformEstimate")
-    ready = transform is not None and transform.get("confidence", 0) > 0
+    ready = bool(transform and transform.get("result_state") == "result_ready")
     return {
         "ok": snapshot.get("lastError") is None,
         "ready": ready,
-        "healthState": _resolve_calibration_health_state(snapshot),
+        "healthState": snapshot.get("calibrationState"),
+        "calibrationState": snapshot.get("calibrationState"),
+        "calibrationStateNote": snapshot.get("calibrationStateNote"),
         "updatedAtMs": snapshot.get("updatedAtMs"),
         "serviceSessionId": snapshot.get("serviceSessionId"),
         "thermalSourceState": snapshot.get("thermalSourceState"),
         "visibleSourceState": snapshot.get("visibleSourceState"),
         "matchedSampleCount": snapshot.get("matchedSampleCount"),
+        "rejectedSampleCount": snapshot.get("rejectedSampleCount"),
         "lastError": snapshot.get("lastError"),
     }
 
@@ -677,7 +1246,9 @@ def build_calibration_health_payload(snapshot: dict[str, Any]) -> dict[str, Any]
 def build_calibration_status_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
     return {
         "ok": snapshot.get("lastError") is None,
-        "healthState": _resolve_calibration_health_state(snapshot),
+        "healthState": snapshot.get("calibrationState"),
+        "calibrationState": snapshot.get("calibrationState"),
+        "calibrationStateNote": snapshot.get("calibrationStateNote"),
         "serviceSessionId": snapshot.get("serviceSessionId"),
         "updatedAtMs": snapshot.get("updatedAtMs"),
         "visibleEye": snapshot.get("visibleEye"),
@@ -697,6 +1268,12 @@ def build_calibration_status_payload(snapshot: dict[str, Any]) -> dict[str, Any]
         "latestVisibleDetection": snapshot.get("latestVisibleDetection"),
         "transform": snapshot.get("latestTransformEstimate"),
         "matchedSampleCount": snapshot.get("matchedSampleCount"),
+        "rejectedSampleCount": snapshot.get("rejectedSampleCount"),
+        "rejectedSamplesByReason": snapshot.get("rejectedSamplesByReason"),
+        "sampleQuality": snapshot.get("sampleQuality"),
+        "solveAttemptCount": snapshot.get("solveAttemptCount"),
+        "solveSuccessCount": snapshot.get("solveSuccessCount"),
+        "recentRejectedSamples": snapshot.get("recentRejectedSamples"),
         "recentMatchedSamples": snapshot.get("recentMatchedSamples"),
     }
 
@@ -724,10 +1301,27 @@ def build_calibration_meta_payload(
             },
         },
         "methods": {
-            "thermalDetection": "hottest_region_threshold_blob_centroid_from_raw16",
-            "visibleDetection": "frame_difference_motion_blob_centroid_from_preview_jpeg",
-            "pointMatching": "nearest_neighbor_by_monotonic_time_window",
-            "transformModel": "isotropic_scale_plus_translation",
+            "thermalDetection": "moving_hot_region_threshold_blob_centroid_from_raw16",
+            "visibleDetection": "continuity_biased_frame_difference_motion_blob_centroid_from_preview_jpeg",
+            "pointMatching": "nearest_neighbor_by_monotonic_time_window_with_sample_quality_gating",
+            "transformModel": "isotropic_scale_plus_translation_with_sanity_checks",
+        },
+        "qualityGates": {
+            "sampleAcceptance": {
+                "maxTimeDeltaMs": DEFAULT_ACCEPTED_MATCH_WINDOW_MS,
+                "minThermalStepPx": DEFAULT_MIN_ACCEPTED_THERMAL_STEP_PX,
+                "minVisibleStepPx": DEFAULT_MIN_ACCEPTED_VISIBLE_STEP_PX,
+                "minThermalContrastC": DEFAULT_THERMAL_MIN_CONTRAST_C,
+                "minVisibleMeanDelta": DEFAULT_VISIBLE_MIN_MEAN_DELTA,
+            },
+            "solveAcceptance": {
+                "minAcceptedSampleCount": DEFAULT_TRANSFORM_MIN_MATCH_COUNT,
+                "minThermalSpreadPx": DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX,
+                "minVisibleSpreadPx": DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX,
+                "maxResidualRmsePx": DEFAULT_SOLVE_MAX_RESIDUAL_RMSE_PX,
+                "minScale": DEFAULT_SOLVE_MIN_SCALE,
+                "maxScale": DEFAULT_SOLVE_MAX_SCALE,
+            },
         },
         "outputs": {
             "health": "/healthz",
@@ -746,50 +1340,120 @@ def build_calibration_meta_payload(
 
 def build_calibration_result_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
     transform = snapshot.get("latestTransformEstimate")
+    published = bool(transform and transform.get("published"))
     return {
-        "ok": transform is not None,
+        "ok": published,
         "serviceSessionId": snapshot.get("serviceSessionId"),
         "updatedAtMs": snapshot.get("updatedAtMs"),
-        "offsetX": transform.get("offset_x") if transform is not None else None,
-        "offsetY": transform.get("offset_y") if transform is not None else None,
-        "scale": transform.get("scale") if transform is not None else None,
-        "confidence": transform.get("confidence") if transform is not None else None,
+        "resultState": snapshot.get("calibrationState"),
+        "resultNote": snapshot.get("calibrationStateNote"),
+        "solveValid": bool(transform and transform.get("solve_valid")),
+        "published": published,
+        "offsetX": transform.get("offset_x") if published else None,
+        "offsetY": transform.get("offset_y") if published else None,
+        "scale": transform.get("scale") if published else None,
+        "confidence": transform.get("confidence") if published else None,
         "confidenceMetric": "heuristic_0_to_1",
-        "residualRmsePx": transform.get("residual_rmse_px") if transform is not None else None,
+        "residualRmsePx": transform.get("residual_rmse_px") if published else None,
         "transformModel": transform.get("model") if transform is not None else None,
-        "transform": transform,
         "matchedSampleCount": snapshot.get("matchedSampleCount"),
+        "rejectedSampleCount": snapshot.get("rejectedSampleCount"),
+        "sampleQuality": snapshot.get("sampleQuality"),
+        "candidateTransform": transform,
     }
 
 
-def _resolve_calibration_health_state(snapshot: dict[str, Any]) -> str:
-    if snapshot.get("lastError") is not None:
-        return "error"
-    if snapshot.get("visibleSourceState") != "live":
-        return "waiting_for_visible_source"
-    if snapshot.get("thermalSourceState") != "live":
-        return "waiting_for_thermal_source"
-    if snapshot.get("latestTransformEstimate") is not None:
-        return "ready"
-    if snapshot.get("matchedSampleCount", 0) > 0:
-        return "collecting_matches"
-    return "tracking"
-
-
-def _resolve_largest_component_label(
-    stats: np.ndarray,
+def _resolve_best_thermal_component_label(
     *,
-    minimum_area_px: int,
+    labels: np.ndarray,
+    stats: np.ndarray,
+    blurred_words: np.ndarray,
+    delta_words: np.ndarray | None,
+    previous_detection: ThermalTargetDetection | None,
 ) -> int:
     best_label = 0
-    best_area = 0
+    best_score = 0.0
     for label in range(1, int(stats.shape[0])):
         area = int(stats[label, cv2.CC_STAT_AREA])
-        if area < minimum_area_px:
+        if area < DEFAULT_THERMAL_MIN_BLOB_AREA_PX:
             continue
-        if area > best_area:
+        component_mask = labels == label
+        mean_heat = float(np.mean(blurred_words[component_mask]))
+        max_heat = float(np.max(blurred_words[component_mask]))
+        motion_score = (
+            float(np.mean(delta_words[component_mask])) / RAW_WORD_TO_CELSIUS_SCALE
+            if delta_words is not None
+            else 0.0
+        )
+        if previous_detection is not None:
+            moments = cv2.moments(component_mask.astype(np.uint8))
+            if moments["m00"] > 0:
+                centroid_x = float(moments["m10"] / moments["m00"])
+                centroid_y = float(moments["m01"] / moments["m00"])
+                distance = hypot(
+                    centroid_x - previous_detection.centroid_x,
+                    centroid_y - previous_detection.centroid_y,
+                )
+                continuity_factor = 1.0 / (1.0 + (distance / 32.0))
+            else:
+                continuity_factor = 0.5
+        else:
+            continuity_factor = 1.0
+        score = ((max_heat - mean_heat) / RAW_WORD_TO_CELSIUS_SCALE) + motion_score
+        score *= max(0.3, continuity_factor) * min(1.0, area / 120.0)
+        if score > best_score:
             best_label = label
-            best_area = area
+            best_score = score
+    return best_label
+
+
+def _resolve_best_visible_component_label(
+    *,
+    labels: np.ndarray,
+    stats: np.ndarray,
+    delta: np.ndarray,
+    previous_detection: VisibleTargetDetection | None,
+    resize_scale: float,
+) -> int:
+    best_label = 0
+    best_score = 0.0
+    processed_area = float(delta.shape[0] * delta.shape[1])
+    for label in range(1, int(stats.shape[0])):
+        area = int(stats[label, cv2.CC_STAT_AREA])
+        if area < DEFAULT_VISIBLE_MIN_MOTION_AREA_PX:
+            continue
+        area_ratio = area / processed_area
+        if area_ratio > DEFAULT_VISIBLE_MAX_BLOB_AREA_RATIO:
+            continue
+        bbox_width = int(stats[label, cv2.CC_STAT_WIDTH])
+        bbox_height = int(stats[label, cv2.CC_STAT_HEIGHT])
+        bbox_area = max(1, bbox_width * bbox_height)
+        compactness = area / float(bbox_area)
+        if compactness < DEFAULT_VISIBLE_MIN_COMPACTNESS:
+            continue
+        component_mask = labels == label
+        mean_delta = float(np.mean(delta[component_mask]))
+        if mean_delta < DEFAULT_VISIBLE_MIN_MEAN_DELTA:
+            continue
+        max_delta = float(np.max(delta[component_mask]))
+        moments = cv2.moments(component_mask.astype(np.uint8))
+        if moments["m00"] <= 0:
+            continue
+        centroid_x_small = float(moments["m10"] / moments["m00"])
+        centroid_y_small = float(moments["m01"] / moments["m00"])
+        if previous_detection is not None:
+            distance = hypot(
+                (centroid_x_small / resize_scale) - previous_detection.centroid_x,
+                (centroid_y_small / resize_scale) - previous_detection.centroid_y,
+            )
+            continuity_factor = 1.0 / (1.0 + (distance / 120.0))
+        else:
+            continuity_factor = 1.0
+        score = (mean_delta / 32.0) * min(1.0, area / 1600.0)
+        score *= min(1.0, max_delta / 96.0) * max(0.4, continuity_factor)
+        if score > best_score:
+            best_label = label
+            best_score = score
     return best_label
 
 
@@ -807,11 +1471,42 @@ def _compute_transform_confidence(
     thermal_spread_px: float,
     visible_spread_px: float,
     residual_rmse_px: float,
+    average_time_delta_ms: float,
 ) -> float:
-    sample_factor = min(1.0, matched_sample_count / 16.0)
-    spread_factor = min(1.0, min(thermal_spread_px, visible_spread_px) / 24.0)
-    residual_factor = max(0.0, 1.0 - (residual_rmse_px / 75.0))
-    return _clamp_confidence(sample_factor * spread_factor * residual_factor)
+    sample_factor = min(1.0, matched_sample_count / 20.0)
+    thermal_spread_factor = min(1.0, thermal_spread_px / 18.0)
+    visible_spread_factor = min(1.0, visible_spread_px / 160.0)
+    residual_factor = max(0.0, 1.0 - (residual_rmse_px / DEFAULT_SOLVE_MAX_RESIDUAL_RMSE_PX))
+    time_factor = max(0.0, 1.0 - (average_time_delta_ms / DEFAULT_ACCEPTED_MATCH_WINDOW_MS))
+    return _clamp_confidence(
+        sample_factor
+        * thermal_spread_factor
+        * visible_spread_factor
+        * residual_factor
+        * max(0.35, time_factor)
+    )
+
+
+def _validate_transform_solution(
+    *,
+    scale: float,
+    offset_x: float,
+    offset_y: float,
+    residual_rmse_px: float,
+    visible_width: int | None,
+    visible_height: int | None,
+) -> str | None:
+    if scale <= 0:
+        return "negative_scale"
+    if scale < DEFAULT_SOLVE_MIN_SCALE or scale > DEFAULT_SOLVE_MAX_SCALE:
+        return "scale_out_of_range"
+    if residual_rmse_px > DEFAULT_SOLVE_MAX_RESIDUAL_RMSE_PX:
+        return "residual_too_high"
+    if visible_width is not None and abs(offset_x) > (visible_width * DEFAULT_SOLVE_MAX_OFFSET_FACTOR):
+        return "offset_x_out_of_range"
+    if visible_height is not None and abs(offset_y) > (visible_height * DEFAULT_SOLVE_MAX_OFFSET_FACTOR):
+        return "offset_y_out_of_range"
+    return None
 
 
 def _parse_required_int_header(headers, header_name: str) -> int:
@@ -826,6 +1521,22 @@ def _parse_required_int_header(headers, header_name: str) -> int:
 
 def _clamp_confidence(value: float) -> float:
     return max(0.0, min(1.0, float(value)))
+
+
+def _format_sample_rejection_reason(reason: str) -> str:
+    return {
+        "time_delta_too_large": "thermal and visible timestamps are too far apart",
+        "thermal_target_low_confidence": "thermal blob confidence is too low",
+        "visible_target_low_confidence": "visible motion confidence is too low",
+        "thermal_target_not_distinct": "thermal blob is not distinct enough",
+        "thermal_target_static": "thermal blob is too static",
+        "thermal_target_too_broad": "thermal hotspot is too broad",
+        "visible_motion_too_weak": "visible motion is too weak",
+        "visible_motion_too_broad": "visible motion is too broad",
+        "visible_motion_too_diffuse": "visible motion is too diffuse",
+        "insufficient_thermal_motion": "thermal centroid movement is too small",
+        "insufficient_visible_motion": "visible centroid movement is too small",
+    }.get(reason, reason.replace("_", " "))
 
 
 def run_calibration_workers(
@@ -871,8 +1582,9 @@ def _thermal_worker_loop(
             if detection is not None:
                 state.update_thermal_detection(detection)
             else:
-                state.update_thermal_source_waiting(
-                    "Waiting for a fresh thermal detection frame."
+                state.update_thermal_source_live(
+                    source_session_id=thermal_client.last_seen_source_session_id,
+                    note="Thermal source is live; waiting for a distinct moving hot target.",
                 )
         except (HTTPError, URLError, TimeoutError, RuntimeError) as error:
             state.update_error(f"Thermal calibration source error: {error}")
@@ -926,10 +1638,12 @@ def _visible_worker_loop(
             detection = detect_visible_target_from_preview_frame(
                 frame,
                 previous_gray_small=visible_client.previous_gray_small,
+                previous_detection=visible_client.previous_detection,
             )
             visible_client.update_previous_gray_small(gray_small)
             state.clear_error()
             if detection is not None:
+                visible_client.update_previous_detection(detection)
                 state.update_visible_detection(detection)
         except RuntimeError as error:
             state.update_error(f"Visible calibration source error: {error}")
