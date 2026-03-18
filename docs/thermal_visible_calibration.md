@@ -165,6 +165,29 @@ Signs that physical overlap / mounting / timing is still the stronger problem:
 - `likelyIssue` stays near insufficient pairs, insufficient motion, or spread-too-small reasons
 - the best hypothesis still has a poor residual or invalid solve
 
+### Right-Eye Overlap Bias Test
+
+If earlier passes weakly hint that the thermal overlap may line up better with the right-eye view, run a deliberate bias test before changing any configuration:
+
+- activate the normal preview path through `ws://<jetson>:8090/jetson/messages`
+- keep the scene otherwise steady
+- move a warm fingertip or hand slowly and broadly through the overlap region you believe should belong to the right-eye view
+- try to span the suspected shared area instead of making small local motions
+
+What would justify trying a manual right-eye assumption next:
+
+- `bestVisibleEye` favors `right` through most usable samples, not just a brief burst
+- the right-eye hypotheses carry a real non-zero `score` advantage over left-eye hypotheses
+- `dominant: true` appears repeatedly with `bestVisibleEye: "right"`
+- right-eye hypotheses produce lower residuals or more `solveValid: true` windows than left-eye hypotheses
+
+What does not justify changing the eye assumption yet:
+
+- `bestVisibleEye` only flickers to `right` briefly
+- `dominant` stays false
+- usable windows collapse to `insufficient_pairs` or `insufficient_recent_motion`
+- left and right hypotheses stay tied near zero score
+
 ## Interpreting Result Quality
 
 Important fields:

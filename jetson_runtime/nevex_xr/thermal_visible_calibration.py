@@ -206,6 +206,7 @@ class ThermalVisibleCalibrationState:
         self.latest_transform_estimate: CalibrationTransformEstimate | None = None
         self.thermal_source_session_id: str | None = None
         self.visible_source_session_id: str | None = None
+        self.last_visible_source_session_id: str | None = None
         self.visible_source_state = "waiting_for_preview_publisher"
         self.visible_source_note = "Visible preview publisher shared-memory source not discovered yet."
         self.thermal_source_state = "waiting_for_thermal_frame"
@@ -246,15 +247,19 @@ class ThermalVisibleCalibrationState:
 
     def update_visible_detection(self, detection: VisibleTargetDetection) -> None:
         with self.lock:
+            previous_visible_session_id = (
+                self.visible_source_session_id or self.last_visible_source_session_id
+            )
             if (
-                self.visible_source_session_id is not None
-                and self.visible_source_session_id != detection.source_session_id
+                previous_visible_session_id is not None
+                and previous_visible_session_id != detection.source_session_id
             ):
                 self._reset_matching_history_locked(
                     "Visible preview session changed; collecting fresh calibration samples."
                 )
             self.latest_visible_detection = detection
             self.visible_source_session_id = detection.source_session_id
+            self.last_visible_source_session_id = detection.source_session_id
             self.visible_source_state = "live"
             self.visible_source_note = "Visible centroid detection live."
             self.visible_detections.append(detection)
@@ -265,14 +270,18 @@ class ThermalVisibleCalibrationState:
 
     def update_secondary_visible_detection(self, detection: VisibleTargetDetection) -> None:
         with self.lock:
+            previous_visible_session_id = (
+                self.visible_source_session_id or self.last_visible_source_session_id
+            )
             if (
-                self.visible_source_session_id is not None
-                and self.visible_source_session_id != detection.source_session_id
+                previous_visible_session_id is not None
+                and previous_visible_session_id != detection.source_session_id
             ):
                 self._reset_matching_history_locked(
                     "Visible preview session changed; collecting fresh calibration samples."
                 )
             self.latest_secondary_visible_detection = detection
+            self.last_visible_source_session_id = detection.source_session_id
             self.secondary_visible_detections.append(detection)
             self.updated_at_ms = int(time.time() * 1000)
 
@@ -283,10 +292,13 @@ class ThermalVisibleCalibrationState:
         note: str,
     ) -> None:
         with self.lock:
+            previous_visible_session_id = (
+                self.visible_source_session_id or self.last_visible_source_session_id
+            )
             if (
                 source_session_id is not None
-                and self.visible_source_session_id is not None
-                and self.visible_source_session_id != source_session_id
+                and previous_visible_session_id is not None
+                and previous_visible_session_id != source_session_id
             ):
                 self._reset_matching_history_locked(
                     "Visible preview session changed; collecting fresh calibration samples."
@@ -295,6 +307,7 @@ class ThermalVisibleCalibrationState:
             self.visible_source_note = note
             if source_session_id:
                 self.visible_source_session_id = source_session_id
+                self.last_visible_source_session_id = source_session_id
             self.updated_at_ms = int(time.time() * 1000)
             self._refresh_calibration_state_locked()
 
