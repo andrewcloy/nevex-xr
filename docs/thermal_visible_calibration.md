@@ -31,11 +31,11 @@ This service adds a separate thermal-to-visible calibration path for moving hot 
   - Reports the current calibration state and whether a ready result is published.
 - `/status.json`
   - Full live status.
-  - Includes current calibration state, source state, latest detections, accepted/rejected sample counts, rejection reasons, sample spread, and the latest solve attempt.
+  - Includes current calibration state, source state, latest detections, accepted/rejected sample counts, rejection reasons, sample spread, the latest solve attempt, and `orientationDiagnostic`.
 - `/result.json`
   - Compact result surface for XR/tooling polling.
   - Publishes `offsetX`, `offsetY`, `scale`, `confidence`, and `residualRmsePx` only when the current solve is publishable.
-  - Also includes `resultState`, `resultNote`, `solveValid`, and `candidateTransform`.
+  - Also includes `resultState`, `resultNote`, `solveValid`, `candidateTransform`, and `orientationDiagnosticSummary`.
 - `/meta.json`
   - Static-ish metadata about sources, detection methods, and quality gates.
 
@@ -78,12 +78,21 @@ This service adds a separate thermal-to-visible calibration path for moving hot 
    The XR app in live mode is the preferred operator path.
    A temporary local debug client also works if you only need to hold the preview publisher up for backend validation.
 5. Wait for `status.json` to move from `waiting_for_visible_source` to `waiting_for_motion`.
-6. Wave a warm hand or fingertip through the overlapping thermal and visible field of view.
+6. Start polling `status.json` or `result.json` once per second so you can watch `orientationDiagnostic` / `orientationDiagnosticSummary`.
+7. Wave a warm hand or fingertip through the overlapping thermal and visible field of view.
+   Use a broad, smooth sweep for about 30 to 60 seconds.
+   Try to cross the center and edges of the overlap instead of hovering in one spot.
+8. While waving, watch:
+   - `orientationDiagnostic.bestHypothesisId`
+   - `orientationDiagnostic.bestVisibleEye`
+   - `orientationDiagnostic.dominant`
+   - `orientationDiagnostic.likelyIssue`
+   - the per-hypothesis `score`, `solveValid`, `positiveScale`, and `residualRmsePx`
 7. Watch `status.json` move through:
    - `waiting_for_motion`
    - `collecting_samples`
    - `result_ready` or `low_confidence`
-8. Poll `result.json` for the current coarse transform.
+9. Poll `result.json` for the current coarse transform.
 
 If the visible source drops away, `visibleSource.state` returns to `waiting_for_preview_publisher`. A previously published coarse result may still remain in `result.json` until a new solve session replaces it.
 
@@ -113,6 +122,49 @@ Current built-in guidance values:
 
 In practice, more movement is better. A small wobble can still leave the service in `collecting_samples` or `low_confidence`.
 
+## Orientation Diagnostic
+
+The orientation diagnostic is observational only:
+
+- it does not flip feeds automatically
+- it does not change the active solve path
+- it does not weaken current gating
+
+It scores recent motion under these simple hypotheses:
+
+- `as_is`
+- `flip_x`
+- `flip_y`
+- `rotate_180`
+
+When both visible-eye histories are available, it also compares the configured eye and the opposite eye assumption.
+
+Use it like this during a live pass:
+
+- activate the preview path through the normal `ws://<jetson>:8090/jetson/messages` client path
+- wait for `waiting_for_motion`
+- wave a warm fingertip or hand through the overlap for 30 to 60 seconds
+- keep the scene otherwise steady
+- compare the hypothesis scores instead of forcing a transform
+
+Signs that orientation mismatch is the stronger problem:
+
+- one non-`as_is` hypothesis repeatedly has the highest `score`
+- `dominant: true` and `likelyIssue: "orientation_flip_candidate"`
+- the best hypothesis has `solveValid: true` or a clearly lower `residualRmsePx` than the others
+
+Signs that wrong-eye pairing may be the stronger problem:
+
+- `bestVisibleEye` repeatedly favors the non-configured eye
+- `dominant: true` and `likelyIssue: "visible_eye_pairing_candidate"`
+
+Signs that physical overlap / mounting / timing is still the stronger problem:
+
+- every hypothesis has very low `score`
+- `dominant: false`
+- `likelyIssue` stays near insufficient pairs, insufficient motion, or spread-too-small reasons
+- the best hypothesis still has a poor residual or invalid solve
+
 ## Interpreting Result Quality
 
 Important fields:
@@ -133,12 +185,29 @@ Important fields:
   - whether the current solve passed hard sanity checks
 - `resultState`
   - whether the service thinks the current result is ready, low-confidence, or still waiting
+- `orientationDiagnostic.bestHypothesisId`
+  - which orientation assumption currently scores highest
+- `orientationDiagnostic.bestVisibleEye`
+  - whether recent motion fits the configured eye or the opposite-eye assumption better
+- `orientationDiagnostic.dominant`
+  - whether one hypothesis is meaningfully ahead of the next-best score
+- `orientationDiagnostic.likelyIssue`
+  - a compact hint about whether the current limit looks like orientation, eye pairing, or just weak shared motion
+- `orientationDiagnostic.hypotheses[*].score`
+  - observational score only; higher is better
+- `orientationDiagnostic.hypotheses[*].positiveScale`
+  - whether that hypothesis yields a positive scale
+- `orientationDiagnostic.hypotheses[*].solveValid`
+  - whether that hypothesis passes sanity checks without being applied
 
 Interpretation:
 
 - `result_ready` with positive scale and moderate residual can be used as a coarse initializer.
 - `low_confidence` means treat the result as suspect; do not trust it as a final alignment.
 - `ok: false` in `result.json` means no publishable transform is currently available.
+- `dominant: true` with a non-`as_is` best hypothesis is a strong hint that the current physical orientation assumption is wrong.
+- `dominant: true` with the opposite `bestVisibleEye` is a strong hint that the wrong visible-eye pairing assumption is being used.
+- low scores across every hypothesis usually mean the backend is still correctly refusing weak data, and the hardware overlap/motion/timing problem should be fixed first.
 
 Auto-calibration is currently a coarse initializer, not a final precision solve. XR-side manual adjustment or later refinement is still expected.
 

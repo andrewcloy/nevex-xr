@@ -26,6 +26,12 @@ DEFAULT_CALIBRATION_MATCH_WINDOW_MS = 150.0
 DEFAULT_CALIBRATION_SAMPLE_INTERVAL_MS = 100
 DEFAULT_CALIBRATION_HISTORY_SIZE = 120
 DEFAULT_VISIBLE_SOURCE_DISCOVERY_INTERVAL_MS = 1000
+DEFAULT_ORIENTATION_DIAGNOSTIC_LOOKBACK_MS = 12_000.0
+DEFAULT_ORIENTATION_DIAGNOSTIC_MAX_TIME_DELTA_MS = 250.0
+DEFAULT_ORIENTATION_DIAGNOSTIC_MIN_PAIR_COUNT = 4
+DEFAULT_ORIENTATION_MIN_THERMAL_CONFIDENCE = 0.05
+DEFAULT_ORIENTATION_MIN_VISIBLE_CONFIDENCE = 0.02
+DEFAULT_ORIENTATION_DOMINANT_MARGIN = 0.04
 DEFAULT_ACCEPTED_MATCH_WINDOW_MS = 90.0
 DEFAULT_THERMAL_THRESHOLD_DELTA_C = 1.5
 DEFAULT_THERMAL_MIN_BLOB_AREA_PX = 9
@@ -46,6 +52,12 @@ DEFAULT_SOLVE_MIN_SCALE = 0.15
 DEFAULT_SOLVE_MAX_SCALE = 8.0
 DEFAULT_SOLVE_MAX_OFFSET_FACTOR = 2.5
 DEFAULT_RESULT_READY_CONFIDENCE = 0.20
+ORIENTATION_HYPOTHESES: tuple[tuple[str, str], ...] = (
+    ("as_is", "As captured"),
+    ("flip_x", "Horizontal flip"),
+    ("flip_y", "Vertical flip"),
+    ("rotate_180", "Rotate 180"),
+)
 
 
 @dataclass(frozen=True)
@@ -153,16 +165,44 @@ class CalibrationTransformEstimate:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class OrientationHypothesisScore:
+    hypothesis_id: str
+    description: str
+    visible_eye: str
+    paired_candidate_count: int
+    unpaired_thermal_count: int
+    unpaired_visible_count: int
+    average_time_delta_ms: float | None
+    max_time_delta_ms: float | None
+    thermal_spread_px: float
+    visible_spread_px: float
+    offset_x: float | None
+    offset_y: float | None
+    scale: float | None
+    residual_rmse_px: float | None
+    confidence: float
+    positive_scale: bool | None
+    solve_valid: bool
+    score: float
+    reason: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 class ThermalVisibleCalibrationState:
     def __init__(self, *, service_session_id: str, visible_eye: str, match_window_ms: float) -> None:
         self.lock = threading.Lock()
         self.service_session_id = service_session_id
         self.visible_eye = visible_eye
+        self.secondary_visible_eye = "right" if visible_eye == "left" else "left"
         self.match_window_ms = match_window_ms
         self.calibration_state = "waiting_for_visible_source"
         self.calibration_state_note = "Visible preview publisher shared-memory source not discovered yet."
         self.latest_thermal_detection: ThermalTargetDetection | None = None
         self.latest_visible_detection: VisibleTargetDetection | None = None
+        self.latest_secondary_visible_detection: VisibleTargetDetection | None = None
         self.latest_transform_estimate: CalibrationTransformEstimate | None = None
         self.thermal_source_session_id: str | None = None
         self.visible_source_session_id: str | None = None
@@ -175,6 +215,7 @@ class ThermalVisibleCalibrationState:
         self.matched_samples = deque(maxlen=DEFAULT_CALIBRATION_HISTORY_SIZE)
         self.thermal_detections = deque(maxlen=DEFAULT_CALIBRATION_HISTORY_SIZE)
         self.visible_detections = deque(maxlen=DEFAULT_CALIBRATION_HISTORY_SIZE)
+        self.secondary_visible_detections = deque(maxlen=DEFAULT_CALIBRATION_HISTORY_SIZE)
         self.consumed_thermal_keys: set[str] = set()
         self.consumed_visible_keys: set[str] = set()
         self.rejected_sample_count = 0
@@ -222,6 +263,19 @@ class ThermalVisibleCalibrationState:
             self._update_transform_locked()
             self._refresh_calibration_state_locked()
 
+    def update_secondary_visible_detection(self, detection: VisibleTargetDetection) -> None:
+        with self.lock:
+            if (
+                self.visible_source_session_id is not None
+                and self.visible_source_session_id != detection.source_session_id
+            ):
+                self._reset_matching_history_locked(
+                    "Visible preview session changed; collecting fresh calibration samples."
+                )
+            self.latest_secondary_visible_detection = detection
+            self.secondary_visible_detections.append(detection)
+            self.updated_at_ms = int(time.time() * 1000)
+
     def update_visible_source_live(
         self,
         *,
@@ -250,6 +304,7 @@ class ThermalVisibleCalibrationState:
             self.visible_source_note = note
             self.visible_source_session_id = None
             self.latest_visible_detection = None
+            self.latest_secondary_visible_detection = None
             self.updated_at_ms = int(time.time() * 1000)
             self._refresh_calibration_state_locked()
 
@@ -290,10 +345,12 @@ class ThermalVisibleCalibrationState:
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
             sample_quality = self._build_sample_quality_summary_locked()
+            orientation_diagnostic = self._build_orientation_diagnostic_locked()
             return {
                 "serviceSessionId": self.service_session_id,
                 "updatedAtMs": self.updated_at_ms,
                 "visibleEye": self.visible_eye,
+                "secondaryVisibleEye": self.secondary_visible_eye,
                 "matchWindowMs": self.match_window_ms,
                 "calibrationState": self.calibration_state,
                 "calibrationStateNote": self.calibration_state_note,
@@ -318,6 +375,7 @@ class ThermalVisibleCalibrationState:
                 "solveAttemptCount": self.solve_attempt_count,
                 "solveSuccessCount": self.solve_success_count,
                 "sampleQuality": sample_quality,
+                "orientationDiagnostic": orientation_diagnostic,
                 "recentMatchedSamples": [sample.to_dict() for sample in list(self.matched_samples)[-10:]],
                 "thermalDetectionCount": len(self.thermal_detections),
                 "visibleDetectionCount": len(self.visible_detections),
@@ -714,10 +772,12 @@ class ThermalVisibleCalibrationState:
 
     def _reset_matching_history_locked(self, note: str) -> None:
         self.latest_visible_detection = None
+        self.latest_secondary_visible_detection = None
         self.latest_transform_estimate = None
         self.matched_samples.clear()
         self.thermal_detections.clear()
         self.visible_detections.clear()
+        self.secondary_visible_detections.clear()
         self.consumed_thermal_keys.clear()
         self.consumed_visible_keys.clear()
         self.rejected_sample_count = 0
@@ -779,6 +839,168 @@ class ThermalVisibleCalibrationState:
             "latestAcceptedVisibleStepPx": (
                 latest_sample.visible_step_from_previous_px if latest_sample is not None else None
             ),
+        }
+
+    def _build_orientation_diagnostic_locked(self) -> dict[str, Any]:
+        latest_monotonic_ns_candidates = [
+            detection.monotonic_timestamp_ns
+            for detection in (
+                self.latest_thermal_detection,
+                self.latest_visible_detection,
+                self.latest_secondary_visible_detection,
+            )
+            if detection is not None
+        ]
+        if not latest_monotonic_ns_candidates:
+            return {
+                "available": False,
+                "configuredVisibleEye": self.visible_eye,
+                "testedVisibleEyes": [],
+                "bestHypothesisId": None,
+                "bestVisibleEye": None,
+                "dominant": False,
+                "likelyIssue": "insufficient_recent_motion",
+                "note": "Need recent thermal and visible detections to score orientation hypotheses.",
+                "hypotheses": [],
+            }
+
+        reference_monotonic_ns = max(latest_monotonic_ns_candidates)
+        thermal_candidates = _filter_recent_detections_by_time(
+            self.thermal_detections,
+            reference_monotonic_ns=reference_monotonic_ns,
+            lookback_ms=DEFAULT_ORIENTATION_DIAGNOSTIC_LOOKBACK_MS,
+            minimum_confidence=DEFAULT_ORIENTATION_MIN_THERMAL_CONFIDENCE,
+        )
+        visible_histories: list[tuple[str, list[VisibleTargetDetection]]] = []
+        visible_candidates = _filter_recent_detections_by_time(
+            self.visible_detections,
+            reference_monotonic_ns=reference_monotonic_ns,
+            lookback_ms=DEFAULT_ORIENTATION_DIAGNOSTIC_LOOKBACK_MS,
+            minimum_confidence=DEFAULT_ORIENTATION_MIN_VISIBLE_CONFIDENCE,
+        )
+        if visible_candidates:
+            visible_histories.append((self.visible_eye, visible_candidates))
+        secondary_visible_candidates = _filter_recent_detections_by_time(
+            self.secondary_visible_detections,
+            reference_monotonic_ns=reference_monotonic_ns,
+            lookback_ms=DEFAULT_ORIENTATION_DIAGNOSTIC_LOOKBACK_MS,
+            minimum_confidence=DEFAULT_ORIENTATION_MIN_VISIBLE_CONFIDENCE,
+        )
+        if secondary_visible_candidates:
+            visible_histories.append((self.secondary_visible_eye, secondary_visible_candidates))
+
+        if not thermal_candidates or not visible_histories:
+            return {
+                "available": False,
+                "configuredVisibleEye": self.visible_eye,
+                "testedVisibleEyes": [eye for eye, _detections in visible_histories],
+                "bestHypothesisId": None,
+                "bestVisibleEye": None,
+                "dominant": False,
+                "likelyIssue": "insufficient_recent_motion",
+                "note": (
+                    "Need recent overlapping thermal and visible detections to score "
+                    "orientation hypotheses."
+                ),
+                "hypotheses": [],
+            }
+
+        hypotheses: list[OrientationHypothesisScore] = []
+        for visible_eye, eye_detections in visible_histories:
+            candidate_pairs, unpaired_thermal_count, unpaired_visible_count = (
+                _build_orientation_candidate_pairs(
+                    thermal_candidates=thermal_candidates,
+                    visible_candidates=eye_detections,
+                    max_time_delta_ms=max(
+                        self.match_window_ms,
+                        DEFAULT_ORIENTATION_DIAGNOSTIC_MAX_TIME_DELTA_MS,
+                    ),
+                )
+            )
+            for hypothesis_id, description in ORIENTATION_HYPOTHESES:
+                hypotheses.append(
+                    _score_orientation_hypothesis(
+                        hypothesis_id=hypothesis_id,
+                        description=description,
+                        visible_eye=visible_eye,
+                        candidate_pairs=candidate_pairs,
+                        unpaired_thermal_count=unpaired_thermal_count,
+                        unpaired_visible_count=unpaired_visible_count,
+                    )
+                )
+
+        hypotheses.sort(
+            key=lambda hypothesis: (
+                hypothesis.score,
+                1 if hypothesis.solve_valid else 0,
+                hypothesis.paired_candidate_count,
+            ),
+            reverse=True,
+        )
+        best_hypothesis = hypotheses[0] if hypotheses else None
+        second_best_hypothesis = hypotheses[1] if len(hypotheses) > 1 else None
+        dominant = bool(
+            best_hypothesis
+            and best_hypothesis.score >= 0.05
+            and best_hypothesis.paired_candidate_count >= DEFAULT_ORIENTATION_DIAGNOSTIC_MIN_PAIR_COUNT
+            and (
+                best_hypothesis.solve_valid
+                or bool(best_hypothesis.positive_scale)
+            )
+            and (
+                second_best_hypothesis is None
+                or best_hypothesis.score
+                >= second_best_hypothesis.score + DEFAULT_ORIENTATION_DOMINANT_MARGIN
+            )
+        )
+        likely_issue = "insufficient_recent_motion"
+        note = "Need more shared motion to score orientation hypotheses."
+        if best_hypothesis is not None:
+            if best_hypothesis.paired_candidate_count < DEFAULT_ORIENTATION_DIAGNOSTIC_MIN_PAIR_COUNT:
+                likely_issue = "insufficient_time_aligned_pairs"
+                note = (
+                    "Recent thermal and visible detections do not overlap in time well "
+                    "enough yet to score orientation confidently."
+                )
+            elif dominant and best_hypothesis.visible_eye != self.visible_eye:
+                likely_issue = "visible_eye_pairing_candidate"
+                note = (
+                    f"Recent motion currently favors the {best_hypothesis.visible_eye} eye "
+                    f"assumption over the configured {self.visible_eye} eye."
+                )
+            elif dominant and best_hypothesis.hypothesis_id != "as_is":
+                likely_issue = "orientation_flip_candidate"
+                note = (
+                    f"Recent motion currently favors the {best_hypothesis.description.lower()} "
+                    "hypothesis over the as-captured orientation."
+                )
+            elif best_hypothesis.reason is not None:
+                likely_issue = best_hypothesis.reason
+                note = (
+                    "No hypothesis currently stands out; the best-scoring orientation still "
+                    f"looks weak because {best_hypothesis.reason.replace('_', ' ')}."
+                )
+            else:
+                likely_issue = "no_clear_orientation_winner"
+                note = (
+                    "No single orientation hypothesis clearly dominates yet. Try a broader "
+                    "warm-hand motion through the overlap."
+                )
+
+        return {
+            "available": bool(hypotheses),
+            "configuredVisibleEye": self.visible_eye,
+            "testedVisibleEyes": [eye for eye, _detections in visible_histories],
+            "bestHypothesisId": (
+                best_hypothesis.hypothesis_id if best_hypothesis is not None else None
+            ),
+            "bestVisibleEye": (
+                best_hypothesis.visible_eye if best_hypothesis is not None else None
+            ),
+            "dominant": dominant,
+            "likelyIssue": likely_issue,
+            "note": note,
+            "hypotheses": [hypothesis.to_dict() for hypothesis in hypotheses],
         }
 
     def _refresh_calibration_state_locked(self) -> None:
@@ -1252,6 +1474,7 @@ def build_calibration_status_payload(snapshot: dict[str, Any]) -> dict[str, Any]
         "serviceSessionId": snapshot.get("serviceSessionId"),
         "updatedAtMs": snapshot.get("updatedAtMs"),
         "visibleEye": snapshot.get("visibleEye"),
+        "secondaryVisibleEye": snapshot.get("secondaryVisibleEye"),
         "matchWindowMs": snapshot.get("matchWindowMs"),
         "thermalSource": {
             "state": snapshot.get("thermalSourceState"),
@@ -1273,6 +1496,7 @@ def build_calibration_status_payload(snapshot: dict[str, Any]) -> dict[str, Any]
         "sampleQuality": snapshot.get("sampleQuality"),
         "solveAttemptCount": snapshot.get("solveAttemptCount"),
         "solveSuccessCount": snapshot.get("solveSuccessCount"),
+        "orientationDiagnostic": snapshot.get("orientationDiagnostic"),
         "recentRejectedSamples": snapshot.get("recentRejectedSamples"),
         "recentMatchedSamples": snapshot.get("recentMatchedSamples"),
     }
@@ -1297,6 +1521,7 @@ def build_calibration_meta_payload(
             "visible": {
                 "type": "jetson_preview_shared_memory_discovery",
                 "eye": snapshot.get("visibleEye"),
+                "secondaryEye": snapshot.get("secondaryVisibleEye"),
                 "runtimeState": snapshot.get("visibleSourceState"),
             },
         },
@@ -1305,6 +1530,7 @@ def build_calibration_meta_payload(
             "visibleDetection": "continuity_biased_frame_difference_motion_blob_centroid_from_preview_jpeg",
             "pointMatching": "nearest_neighbor_by_monotonic_time_window_with_sample_quality_gating",
             "transformModel": "isotropic_scale_plus_translation_with_sanity_checks",
+            "orientationDiagnostic": "observational_flip_rotation_hypothesis_scoring",
         },
         "qualityGates": {
             "sampleAcceptance": {
@@ -1321,6 +1547,12 @@ def build_calibration_meta_payload(
                 "maxResidualRmsePx": DEFAULT_SOLVE_MAX_RESIDUAL_RMSE_PX,
                 "minScale": DEFAULT_SOLVE_MIN_SCALE,
                 "maxScale": DEFAULT_SOLVE_MAX_SCALE,
+            },
+            "orientationDiagnostic": {
+                "lookbackMs": DEFAULT_ORIENTATION_DIAGNOSTIC_LOOKBACK_MS,
+                "maxTimeDeltaMs": DEFAULT_ORIENTATION_DIAGNOSTIC_MAX_TIME_DELTA_MS,
+                "minPairCount": DEFAULT_ORIENTATION_DIAGNOSTIC_MIN_PAIR_COUNT,
+                "testedHypotheses": [hypothesis_id for hypothesis_id, _description in ORIENTATION_HYPOTHESES],
             },
         },
         "outputs": {
@@ -1359,7 +1591,281 @@ def build_calibration_result_payload(snapshot: dict[str, Any]) -> dict[str, Any]
         "matchedSampleCount": snapshot.get("matchedSampleCount"),
         "rejectedSampleCount": snapshot.get("rejectedSampleCount"),
         "sampleQuality": snapshot.get("sampleQuality"),
+        "orientationDiagnosticSummary": _build_orientation_diagnostic_summary(
+            snapshot.get("orientationDiagnostic"),
+        ),
         "candidateTransform": transform,
+    }
+
+
+def _filter_recent_detections_by_time(
+    detections,
+    *,
+    reference_monotonic_ns: int,
+    lookback_ms: float,
+    minimum_confidence: float,
+):
+    minimum_monotonic_ns = max(
+        0,
+        reference_monotonic_ns - int(lookback_ms * 1_000_000.0),
+    )
+    return [
+        detection
+        for detection in detections
+        if detection.monotonic_timestamp_ns >= minimum_monotonic_ns
+        and detection.confidence >= minimum_confidence
+    ]
+
+
+def _build_orientation_candidate_pairs(
+    *,
+    thermal_candidates: list[ThermalTargetDetection],
+    visible_candidates: list[VisibleTargetDetection],
+    max_time_delta_ms: float,
+) -> tuple[list[tuple[ThermalTargetDetection, VisibleTargetDetection, float]], int, int]:
+    pair_candidates: list[tuple[float, int, int]] = []
+    for thermal_index, thermal_detection in enumerate(thermal_candidates):
+        for visible_index, visible_detection in enumerate(visible_candidates):
+            delta_ms = abs(
+                thermal_detection.monotonic_timestamp_ns
+                - visible_detection.monotonic_timestamp_ns
+            ) / 1_000_000.0
+            if delta_ms <= max_time_delta_ms:
+                pair_candidates.append((delta_ms, thermal_index, visible_index))
+    pair_candidates.sort(key=lambda item: item[0])
+
+    used_thermal_indexes: set[int] = set()
+    used_visible_indexes: set[int] = set()
+    paired_samples: list[tuple[ThermalTargetDetection, VisibleTargetDetection, float]] = []
+    for delta_ms, thermal_index, visible_index in pair_candidates:
+        if thermal_index in used_thermal_indexes or visible_index in used_visible_indexes:
+            continue
+        used_thermal_indexes.add(thermal_index)
+        used_visible_indexes.add(visible_index)
+        paired_samples.append(
+            (
+                thermal_candidates[thermal_index],
+                visible_candidates[visible_index],
+                round(delta_ms, 2),
+            )
+        )
+
+    return (
+        paired_samples,
+        max(0, len(thermal_candidates) - len(used_thermal_indexes)),
+        max(0, len(visible_candidates) - len(used_visible_indexes)),
+    )
+
+
+def _apply_orientation_hypothesis_to_point(
+    *,
+    x: float,
+    y: float,
+    width: int,
+    height: int,
+    hypothesis_id: str,
+) -> tuple[float, float]:
+    if hypothesis_id == "flip_x":
+        return float((width - 1) - x), float(y)
+    if hypothesis_id == "flip_y":
+        return float(x), float((height - 1) - y)
+    if hypothesis_id == "rotate_180":
+        return float((width - 1) - x), float((height - 1) - y)
+    return float(x), float(y)
+
+
+def _score_orientation_hypothesis(
+    *,
+    hypothesis_id: str,
+    description: str,
+    visible_eye: str,
+    candidate_pairs: list[tuple[ThermalTargetDetection, VisibleTargetDetection, float]],
+    unpaired_thermal_count: int,
+    unpaired_visible_count: int,
+) -> OrientationHypothesisScore:
+    if not candidate_pairs:
+        return OrientationHypothesisScore(
+            hypothesis_id=hypothesis_id,
+            description=description,
+            visible_eye=visible_eye,
+            paired_candidate_count=0,
+            unpaired_thermal_count=unpaired_thermal_count,
+            unpaired_visible_count=unpaired_visible_count,
+            average_time_delta_ms=None,
+            max_time_delta_ms=None,
+            thermal_spread_px=0.0,
+            visible_spread_px=0.0,
+            offset_x=None,
+            offset_y=None,
+            scale=None,
+            residual_rmse_px=None,
+            confidence=0.0,
+            positive_scale=None,
+            solve_valid=False,
+            score=0.0,
+            reason="no_time_aligned_pairs",
+        )
+
+    transformed_thermal_points: list[tuple[float, float]] = []
+    visible_points: list[tuple[float, float]] = []
+    time_deltas_ms = [delta_ms for _thermal, _visible, delta_ms in candidate_pairs]
+    for thermal_detection, visible_detection, _delta_ms in candidate_pairs:
+        transformed_thermal_points.append(
+            _apply_orientation_hypothesis_to_point(
+                x=thermal_detection.centroid_x,
+                y=thermal_detection.centroid_y,
+                width=thermal_detection.image_width,
+                height=thermal_detection.image_height,
+                hypothesis_id=hypothesis_id,
+            )
+        )
+        visible_points.append(
+            (
+                float(visible_detection.centroid_x),
+                float(visible_detection.centroid_y),
+            )
+        )
+
+    thermal_points_array = np.asarray(transformed_thermal_points, dtype=np.float64)
+    visible_points_array = np.asarray(visible_points, dtype=np.float64)
+    paired_candidate_count = len(candidate_pairs)
+    average_time_delta_ms = float(np.mean(time_deltas_ms))
+    max_time_delta_ms = float(max(time_deltas_ms))
+    thermal_spread_px = _compute_point_spread_px(thermal_points_array)
+    visible_spread_px = _compute_point_spread_px(visible_points_array)
+    if paired_candidate_count < DEFAULT_ORIENTATION_DIAGNOSTIC_MIN_PAIR_COUNT:
+        return OrientationHypothesisScore(
+            hypothesis_id=hypothesis_id,
+            description=description,
+            visible_eye=visible_eye,
+            paired_candidate_count=paired_candidate_count,
+            unpaired_thermal_count=unpaired_thermal_count,
+            unpaired_visible_count=unpaired_visible_count,
+            average_time_delta_ms=round(average_time_delta_ms, 2),
+            max_time_delta_ms=round(max_time_delta_ms, 2),
+            thermal_spread_px=round(thermal_spread_px, 3),
+            visible_spread_px=round(visible_spread_px, 3),
+            offset_x=None,
+            offset_y=None,
+            scale=None,
+            residual_rmse_px=None,
+            confidence=0.0,
+            positive_scale=None,
+            solve_valid=False,
+            score=0.0,
+            reason="insufficient_pairs",
+        )
+
+    design_matrix_rows: list[list[float]] = []
+    observation_values: list[float] = []
+    for thermal_point, visible_point in zip(thermal_points_array, visible_points_array):
+        design_matrix_rows.append([thermal_point[0], 1.0, 0.0])
+        observation_values.append(float(visible_point[0]))
+        design_matrix_rows.append([thermal_point[1], 0.0, 1.0])
+        observation_values.append(float(visible_point[1]))
+
+    design_matrix = np.asarray(design_matrix_rows, dtype=np.float64)
+    observations = np.asarray(observation_values, dtype=np.float64)
+    solution, _, _, _ = np.linalg.lstsq(design_matrix, observations, rcond=None)
+    scale = float(solution[0])
+    offset_x = float(solution[1])
+    offset_y = float(solution[2])
+    predicted_visible_points = np.column_stack(
+        (
+            (thermal_points_array[:, 0] * scale) + offset_x,
+            (thermal_points_array[:, 1] * scale) + offset_y,
+        )
+    )
+    residuals = visible_points_array - predicted_visible_points
+    residual_rmse_px = float(
+        np.sqrt(np.mean(np.sum(np.square(residuals), axis=1)))
+    )
+    confidence = _compute_transform_confidence(
+        matched_sample_count=paired_candidate_count,
+        thermal_spread_px=thermal_spread_px,
+        visible_spread_px=visible_spread_px,
+        residual_rmse_px=residual_rmse_px,
+        average_time_delta_ms=average_time_delta_ms,
+    )
+    validation_reason: str | None = None
+    if thermal_spread_px < DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX:
+        validation_reason = "thermal_spread_too_small"
+    elif visible_spread_px < DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX:
+        validation_reason = "visible_spread_too_small"
+    if validation_reason is None:
+        first_visible_detection = candidate_pairs[0][1]
+        validation_reason = _validate_transform_solution(
+            scale=scale,
+            offset_x=offset_x,
+            offset_y=offset_y,
+            residual_rmse_px=residual_rmse_px,
+            visible_width=first_visible_detection.image_width,
+            visible_height=first_visible_detection.image_height,
+        )
+    solve_valid = validation_reason is None
+    residual_factor = max(0.0, 1.0 - (residual_rmse_px / 60.0))
+    spread_factor = min(1.0, thermal_spread_px / DEFAULT_SOLVE_MIN_THERMAL_SPREAD_PX) * min(
+        1.0,
+        visible_spread_px / DEFAULT_SOLVE_MIN_VISIBLE_SPREAD_PX,
+    )
+    time_factor = max(
+        0.0,
+        1.0 - (
+            average_time_delta_ms
+            / max(DEFAULT_ORIENTATION_DIAGNOSTIC_MAX_TIME_DELTA_MS, 1.0)
+        ),
+    )
+    pair_factor = min(1.0, paired_candidate_count / 10.0)
+    positive_scale_factor = 1.0 if scale > 0.0 else 0.2
+    score = (
+        (residual_factor * 0.40)
+        + (spread_factor * 0.20)
+        + (time_factor * 0.15)
+        + (pair_factor * 0.15)
+        + (positive_scale_factor * 0.10)
+    )
+    if not solve_valid:
+        score *= 0.75 if scale > 0.0 else 0.45
+    return OrientationHypothesisScore(
+        hypothesis_id=hypothesis_id,
+        description=description,
+        visible_eye=visible_eye,
+        paired_candidate_count=paired_candidate_count,
+        unpaired_thermal_count=unpaired_thermal_count,
+        unpaired_visible_count=unpaired_visible_count,
+        average_time_delta_ms=round(average_time_delta_ms, 2),
+        max_time_delta_ms=round(max_time_delta_ms, 2),
+        thermal_spread_px=round(thermal_spread_px, 3),
+        visible_spread_px=round(visible_spread_px, 3),
+        offset_x=round(offset_x, 3),
+        offset_y=round(offset_y, 3),
+        scale=round(scale, 6),
+        residual_rmse_px=round(residual_rmse_px, 3),
+        confidence=round(confidence, 3),
+        positive_scale=scale > 0.0,
+        solve_valid=solve_valid,
+        score=round(score, 3),
+        reason=validation_reason,
+    )
+
+
+def _build_orientation_diagnostic_summary(orientation_diagnostic: Any) -> dict[str, Any] | None:
+    if not isinstance(orientation_diagnostic, dict):
+        return None
+    return {
+        "available": orientation_diagnostic.get("available"),
+        "configuredVisibleEye": orientation_diagnostic.get("configuredVisibleEye"),
+        "testedVisibleEyes": orientation_diagnostic.get("testedVisibleEyes"),
+        "bestHypothesisId": orientation_diagnostic.get("bestHypothesisId"),
+        "bestVisibleEye": orientation_diagnostic.get("bestVisibleEye"),
+        "dominant": orientation_diagnostic.get("dominant"),
+        "likelyIssue": orientation_diagnostic.get("likelyIssue"),
+        "note": orientation_diagnostic.get("note"),
+        "bestHypothesis": (
+            orientation_diagnostic.get("hypotheses", [None])[0]
+            if orientation_diagnostic.get("hypotheses")
+            else None
+        ),
     }
 
 
@@ -1549,6 +2055,7 @@ def run_calibration_workers(
 ) -> list[threading.Thread]:
     thermal_client = ThermalCalibrationClient(base_url=thermal_base_url)
     visible_client = VisibleCalibrationClient(eye=visible_eye)
+    secondary_visible_client = VisibleCalibrationClient(eye=state.secondary_visible_eye)
 
     threads = [
         threading.Thread(
@@ -1562,6 +2069,12 @@ def run_calibration_workers(
             args=(state, visible_client, stop_event, sample_interval_ms),
             daemon=True,
             name="visible-calibration-worker",
+        ),
+        threading.Thread(
+            target=_secondary_visible_worker_loop,
+            args=(state, secondary_visible_client, stop_event, sample_interval_ms),
+            daemon=True,
+            name="secondary-visible-orientation-worker",
         ),
     ]
     for thread in threads:
@@ -1650,4 +2163,49 @@ def _visible_worker_loop(
             state.update_visible_source_waiting(
                 "Visible preview source unavailable or waiting for motion."
             )
+        stop_event.wait(sample_interval_ms / 1000.0)
+
+
+def _secondary_visible_worker_loop(
+    state: ThermalVisibleCalibrationState,
+    visible_client: VisibleCalibrationClient,
+    stop_event: threading.Event,
+    sample_interval_ms: int,
+) -> None:
+    while not stop_event.is_set():
+        try:
+            visible_client._refresh_runtime_config_if_needed()  # noqa: SLF001
+            source_state, _source_note = visible_client.source_state
+            if source_state != "live":
+                stop_event.wait(sample_interval_ms / 1000.0)
+                continue
+            frame = visible_client.shared_memory_reader.read_latest_frame(eye=visible_client.eye)
+            if frame is None:
+                stop_event.wait(sample_interval_ms / 1000.0)
+                continue
+            gray = cv2.cvtColor(frame.image_bgr, cv2.COLOR_BGR2GRAY)
+            resize_scale = 0.5 if gray.shape[1] >= 640 else 1.0
+            if resize_scale != 1.0:
+                gray_small = cv2.resize(
+                    gray,
+                    (
+                        int(gray.shape[1] * resize_scale),
+                        int(gray.shape[0] * resize_scale),
+                    ),
+                    interpolation=cv2.INTER_AREA,
+                )
+            else:
+                gray_small = gray
+            gray_small = cv2.GaussianBlur(gray_small, (7, 7), 0)
+            detection = detect_visible_target_from_preview_frame(
+                frame,
+                previous_gray_small=visible_client.previous_gray_small,
+                previous_detection=visible_client.previous_detection,
+            )
+            visible_client.update_previous_gray_small(gray_small)
+            if detection is not None:
+                visible_client.update_previous_detection(detection)
+                state.update_secondary_visible_detection(detection)
+        except RuntimeError:
+            pass
         stop_event.wait(sample_interval_ms / 1000.0)
