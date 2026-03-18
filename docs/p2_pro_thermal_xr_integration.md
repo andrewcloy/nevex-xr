@@ -93,8 +93,8 @@ Legacy aliases retained for compatibility:
 Practical usage:
 
 - `GET /healthz` reports service reachability plus an explicit thermal health state
-- `GET /status.json` returns a small polling-friendly summary for operators, XR tooling, or reconnect logic
-- `GET /meta.json` returns a stable contract snapshot for display, raw, endpoints, frame timing, and health
+- `GET /status.json` returns a small polling-friendly summary for operators, XR tooling, reconnect logic, and registration geometry
+- `GET /meta.json` returns a stable contract snapshot for display, raw, source, geometry, endpoints, frame timing, and health
 - `GET /metrics.json` returns a lighter-weight polling payload for ongoing status checks
 - `GET /thermal_display/latest.png` returns the newest normalized thermal display frame
 - `GET /thermal_raw/latest.bin` returns the newest raw 16-bit thermal plane plus lightweight metadata headers
@@ -157,11 +157,48 @@ Temperature conversion:
 
 The raw path is intentionally separate from the display path.
 
+## Geometry And Orientation Assumptions
+
+The thermal service now exposes geometry and source metadata under:
+
+- `meta.json.geometry`
+- `meta.json.source`
+- `status.json.geometry`
+- `status.json.source`
+
+Current stable assumptions:
+
+- capture geometry is `256x384`
+- display geometry is `256x192`
+- raw geometry is `256x192`
+- `frameLayout=split_display_plus_raw` means the server is treating the capture as a height split
+- for split frames, the top half is treated as the display plane and the bottom half is treated as the raw thermal plane
+- the server applies no mirror, flip, or rotation correction
+- the thermal output should therefore be treated as capture-native and still uncalibrated relative to visible-light optical orientation
+
+Orientation guidance:
+
+- `rotationDegreesClockwise=0`
+- `mirroredHorizontally=false`
+- `flippedVertically=false`
+- `opticalOrientationCalibrated=false`
+
+These fields mean only that the Jetson server is not transforming the thermal image.
+They do not claim that the current output is already registered to the visible cameras.
+
+Palette/source guidance:
+
+- `selectedPalette` is request-scoped, not a global service state
+- `sourceMode=uvc_split_display_plus_raw` is the expected P2 Pro mode during current registration experiments
+- if the source mode changes away from split capture, re-check registration assumptions before using saved transforms
+
 ## Metadata Contract
 
 `GET /meta.json` returns:
 
 - endpoint paths
+- source identity and mode
+- geometry and orientation assumptions
 - thermal display contract
 - raw contract
 - current health snapshot
@@ -189,6 +226,16 @@ the earlier contract.
 
 - `healthState`
 - `serviceSessionId`
+- `source.sourceMode`
+- `source.selectedPalette`
+- `geometry.captureWidth`
+- `geometry.captureHeight`
+- `geometry.displayWidth`
+- `geometry.displayHeight`
+- `geometry.rawWidth`
+- `geometry.rawHeight`
+- `geometry.frameLayout`
+- `geometry.orientation`
 - `frame.frameIndex`
 - `frame.timestampMs`
 - `frame.monotonicTimestampNs`
@@ -320,12 +367,17 @@ When future thermal/visible synchronization work begins, the XR app should prefe
 - `frameIndex` for continuity and gap detection
 - `captureAgeMs` for deciding whether a frame is still useful at presentation time
 
-Recommended source of truth for future fusion:
+Recommended source of truth for registration and future fusion:
 
 - use `monotonicTimestampNs` as the primary timing anchor
 - use `serviceSessionId + frameIndex` as the continuity key within the thermal service
 - treat `timestampMs` as a wall-clock debugging field, not the primary alignment clock
 - treat `captureAgeMs` as a response-time freshness metric that depends on when the endpoint was queried
+- treat `frameIndex` as monotonic only inside a single `serviceSessionId`
+
+Practical timing rule:
+
+- for XR-side manual registration experiments, trust `monotonicTimestampNs` first, use `serviceSessionId` to detect restarts, and use `captureAgeMs` only as a freshness check when deciding whether a frame is recent enough to align against
 
 Still deferred for the later fusion phase:
 
@@ -347,6 +399,21 @@ Current observed Jetson-local behavior during bring-up:
 
 These numbers were measured on loopback and should be treated as bring-up
 baselines, not final over-the-network XR latency guarantees.
+
+## Registration Workflow
+
+Recommended first manual alignment loop:
+
+1. start the thermal service with `./jetson_runtime/ensure_p2_pro_thermal_server.sh start`
+2. confirm `GET /status.json` reports `healthState=streaming`
+3. run the XR app in live thermal mode
+4. use XR-side alignment controls to adjust translation, rotation, scale, or any other registration parameters
+5. record the final transform values together with the current `serviceSessionId`, `sourceMode`, and geometry assumptions
+
+Operator note:
+
+- if the thermal image looks mirrored, flipped, or rotated in XR, treat that as a registration/calibration finding and record the XR-side correction first
+- do not change the Jetson thermal service orientation behavior during the first manual registration pass unless a deliberate server-side transform policy is chosen later
 
 ## Resource Impact
 

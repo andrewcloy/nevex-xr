@@ -225,6 +225,7 @@ def build_handler(store: ThermalFrameStore):
                     frame,
                     service_state=service_state,
                     health=health,
+                    palette=palette,
                 )
                 self._send_json(payload, HTTPStatus.OK)
                 return
@@ -475,6 +476,7 @@ def build_meta_payload(
     health: dict[str, Any],
     palette: str,
 ) -> dict:
+    camera_runtime_state = service_state["cameraRuntimeState"]
     return {
         "ok": True,
         "serviceSessionId": health["serviceSessionId"],
@@ -489,6 +491,15 @@ def build_meta_payload(
             "thermalRawBin": "/thermal_raw/latest.bin",
             "mjpegStream": f"/stream.mjpeg?palette={palette}",
         },
+        "source": build_source_payload(
+            frame,
+            camera_runtime_state=camera_runtime_state,
+            palette=palette,
+        ),
+        "geometry": build_geometry_payload(
+            frame,
+            camera_runtime_state=camera_runtime_state,
+        ),
         "thermalDisplay": {
             "width": frame.metadata.display_width,
             "height": frame.metadata.display_height,
@@ -579,7 +590,9 @@ def build_status_payload(
     *,
     service_state: dict[str, Any],
     health: dict[str, Any],
+    palette: str,
 ) -> dict:
+    camera_runtime_state = service_state["cameraRuntimeState"]
     return {
         "ok": health["state"] in {"connected", "streaming"},
         "serviceSessionId": health["serviceSessionId"],
@@ -597,6 +610,15 @@ def build_status_payload(
             "captureOpen": health["captureOpen"],
             "lastErrorText": health["lastErrorText"],
         },
+        "source": build_source_payload(
+            frame,
+            camera_runtime_state=camera_runtime_state,
+            palette=palette,
+        ),
+        "geometry": build_geometry_payload(
+            frame,
+            camera_runtime_state=camera_runtime_state,
+        ),
         "frame": {
             "frameIndex": frame.metadata.frame_index if frame else None,
             "timestampMs": frame.metadata.timestamp_ms if frame else None,
@@ -612,6 +634,79 @@ def build_status_payload(
             "rawHeight": frame.metadata.raw_height if frame else None,
         },
     }
+
+
+def build_source_payload(
+    frame: P2ProThermalFrame | None,
+    *,
+    camera_runtime_state: dict[str, Any],
+    palette: str,
+) -> dict[str, Any]:
+    return {
+        "devicePath": camera_runtime_state.get("devicePath"),
+        "transport": "uvc_v4l2",
+        "sourceMode": resolve_source_mode(frame),
+        "frameLayout": frame.metadata.frame_layout if frame else None,
+        "selectedPalette": palette,
+        "defaultPalette": "grayscale",
+        "paletteScope": "request_scoped",
+        "rawAvailable": bool(frame is not None and frame.raw16le_bytes is not None),
+        "rawEncoding": frame.metadata.raw_encoding if frame else None,
+    }
+
+
+def build_geometry_payload(
+    frame: P2ProThermalFrame | None,
+    *,
+    camera_runtime_state: dict[str, Any],
+) -> dict[str, Any]:
+    frame_layout = frame.metadata.frame_layout if frame else None
+    is_split_layout = frame_layout == "split_display_plus_raw"
+
+    return {
+        "captureWidth": frame.metadata.capture_width
+        if frame is not None
+        else camera_runtime_state.get("requestedWidth"),
+        "captureHeight": frame.metadata.capture_height
+        if frame is not None
+        else camera_runtime_state.get("requestedHeight"),
+        "displayWidth": frame.metadata.display_width if frame is not None else None,
+        "displayHeight": frame.metadata.display_height if frame is not None else None,
+        "rawWidth": frame.metadata.raw_width if frame is not None else None,
+        "rawHeight": frame.metadata.raw_height if frame is not None else None,
+        "frameLayout": frame_layout,
+        "displayOrigin": "top_left",
+        "splitStructure": {
+            "axis": "vertical_halves" if is_split_layout else None,
+            "displayPlaneRegion": "top_half"
+            if is_split_layout
+            else ("full_frame" if frame_layout == "display_only" else None),
+            "rawPlaneRegion": "bottom_half" if is_split_layout else None,
+            "planeOrderAssumption": "top_display_bottom_raw"
+            if is_split_layout
+            else None,
+        },
+        "orientation": {
+            "serverTransformApplied": "none",
+            "rotationDegreesClockwise": 0,
+            "mirroredHorizontally": False,
+            "flippedVertically": False,
+            "opticalOrientationCalibrated": False,
+            "reference": "capture_native_uncalibrated",
+            "notes": (
+                "Server preserves capture-native orientation and applies no "
+                "mirror, flip, or rotation correction."
+            ),
+        },
+    }
+
+
+def resolve_source_mode(frame: P2ProThermalFrame | None) -> str:
+    if frame is None:
+        return "uvc_pending_first_frame"
+    if frame.metadata.frame_layout == "split_display_plus_raw":
+        return "uvc_split_display_plus_raw"
+    return "uvc_display_only"
 
 
 def resolve_capture_age_ms(frame: P2ProThermalFrame) -> float:
