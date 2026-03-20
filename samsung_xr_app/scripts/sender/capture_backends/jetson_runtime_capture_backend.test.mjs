@@ -58,12 +58,17 @@ describe("JetsonRuntimeCaptureBackend", () => {
     const startupStatus = backend.getStatus();
     expect(backend.shouldAutoSendFrames()).toBe(false);
     expect(startupStatus.runtimeProfileName).toBe("quality_1080p30");
-    expect(startupStatus.preflightOverallStatus).toBe("pass");
+    expect(startupStatus.preflightOverallStatus).toBeUndefined();
     expect(startupStatus.captureHealthState).toBe("healthy");
     expect(startupStatus.availableProfileNames).toEqual([
       "quality_1080p30",
       "low_latency_720p60",
     ]);
+    expect(
+      calls.some((args) => {
+        return args.includes("--mode") && args.includes("preflight");
+      }),
+    ).toBe(false);
     expect(
       calls.some((args) => {
         return (
@@ -156,6 +161,7 @@ describe("JetsonRuntimeCaptureBackend", () => {
 
   it("pulls Jetson-authored preview frames from the persistent preview publisher", async () => {
     const senderReceivedAtMs = 1710201600042;
+    const calls = [];
     const backend = new JetsonRuntimeCaptureBackend(
       {
         jetsonRuntimeAppPath: "/repo/jetson_runtime/app.py",
@@ -165,7 +171,7 @@ describe("JetsonRuntimeCaptureBackend", () => {
         fps: 2,
       },
       {
-        execFileImpl: createExecFileStub([]),
+        execFileImpl: createExecFileStub(calls),
         spawnImpl: createSpawnStub({
           previewPublisherEvents: [
             createPreviewPublisherStatusEvent("starting"),
@@ -187,6 +193,7 @@ describe("JetsonRuntimeCaptureBackend", () => {
     expect(capturedPair.extras.previewFrameId).toBe(1);
     expect(capturedPair.extras.previewPairTimestampMs).toBe(1710201600000);
     expect(capturedPair.extras.previewPublisherPublishedAtMs).toBe(1710201600016);
+    expect(capturedPair.extras.previewFrameEmitCompleteAtMs).toBe(1710201600016);
     expect(capturedPair.extras.previewSenderReceivedAtMs).toBe(senderReceivedAtMs);
     expect(capturedPair.extras.previewLeftReceivedAtMs).toBe(1710201600000);
     expect(capturedPair.extras.previewRightReceivedAtMs).toBe(1710201600000);
@@ -195,6 +202,59 @@ describe("JetsonRuntimeCaptureBackend", () => {
     expect(status.frameSourceMode).toBe("camera");
     expect(status.detailText).toContain("Jetson preview live.");
     expect(status.capturesSucceeded).toBe(1);
+    expect(
+      calls.some((args) => {
+        return args.includes("--mode") && args.includes("preflight");
+      }),
+    ).toBe(true);
+
+    await backend.stop();
+  });
+
+  it("annotates preview continuity and observed availability fps", async () => {
+    let availabilityIndex = 0;
+    const backend = new JetsonRuntimeCaptureBackend(
+      {
+        jetsonRuntimeAppPath: "/repo/jetson_runtime/app.py",
+        jetsonRuntimeConfigPath: "/repo/jetson_runtime/config/camera_config.json",
+        jetsonRuntimePythonBin: "python3",
+        jetsonPreviewEnabled: true,
+        fps: 60,
+      },
+      {
+        execFileImpl: createExecFileStub([]),
+        spawnImpl: createSpawnStub({
+          previewPublisherEvents: [
+            createPreviewPublisherStatusEvent("starting"),
+            createPreviewPublisherFramePayload(),
+            createPreviewPublisherFramePayload({
+              frame_id: 2,
+              timestamp_ms: 1710201600017,
+              published_at_ms: 1710201600033,
+              left: {
+                sequence_id: 2,
+                received_at_ms: 1710201600017,
+              },
+              right: {
+                sequence_id: 2,
+                received_at_ms: 1710201600017,
+              },
+            }),
+          ],
+        }),
+        nowFn: () => 1710201600042 + availabilityIndex++,
+      },
+    );
+
+    await backend.start();
+    const capturedPair = await backend.captureStereoPair();
+
+    expect(capturedPair.extras.previewFrameId).toBe(2);
+    expect(capturedPair.extras.previewFrameIdDelta).toBe(1);
+    expect(capturedPair.extras.previewFrameGapFromPrevious).toBe(0);
+    expect(capturedPair.extras.previewFrameEmitCompleteAtMs).toBe(1710201600033);
+    expect(capturedPair.extras.previewAvailabilityFpsObserved).toBeTypeOf("number");
+    expect(capturedPair.extras.previewAvailabilityFpsObserved).toBeGreaterThan(0);
 
     await backend.stop();
   });
@@ -594,20 +654,23 @@ function createPreviewPublisherStatusEvent(previewState) {
   };
 }
 
-function createPreviewPublisherFramePayload() {
+function createPreviewPublisherFramePayload(overrides = {}) {
+  const leftOverrides = overrides.left ?? {};
+  const rightOverrides = overrides.right ?? {};
   return {
+    ...overrides,
     event_type: "preview_frame",
     mode: "stereo-preview-publisher",
     transport_mode: "shared_memory",
-    frame_id: 1,
-    timestamp_ms: 1710201600000,
-    published_at_ms: 1710201600016,
+    frame_id: overrides.frame_id ?? 1,
+    timestamp_ms: overrides.timestamp_ms ?? 1710201600000,
+    published_at_ms: overrides.published_at_ms ?? 1710201600016,
     profile_name: "headset_preview_720p60",
     publish_fps: 2,
     left: {
       eye: "left",
-      sequence_id: 1,
-      received_at_ms: 1710201600000,
+      sequence_id: leftOverrides.sequence_id ?? 1,
+      received_at_ms: leftOverrides.received_at_ms ?? 1710201600000,
       mime_type: "image/jpeg",
       image_width: 1280,
       image_height: 720,
@@ -616,8 +679,8 @@ function createPreviewPublisherFramePayload() {
     },
     right: {
       eye: "right",
-      sequence_id: 1,
-      received_at_ms: 1710201600000,
+      sequence_id: rightOverrides.sequence_id ?? 1,
+      received_at_ms: rightOverrides.received_at_ms ?? 1710201600000,
       mime_type: "image/jpeg",
       image_width: 1280,
       image_height: 720,

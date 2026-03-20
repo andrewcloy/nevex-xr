@@ -13,6 +13,8 @@
     "sender:runtime:simulated:bringup": "node ./scripts/jetson_sender_runtime.mjs --provider camera --capture-backend simulated --image-mode binary_frame --health-log --health-log-interval-ms 3000",
     "sender:runtime:jetson": "node ./scripts/jetson_sender_runtime.mjs --provider camera --capture-backend jetson --jetson-preview-enabled true --jetson-profile headset_preview_720p60 --fps 60 --image-mode binary_frame",
     "sender:runtime:jetson:bringup": "node ./scripts/jetson_sender_runtime.mjs --provider camera --capture-backend jetson --jetson-preview-enabled true --jetson-profile headset_preview_720p60 --fps 60 --image-mode binary_frame --health-log --health-log-interval-ms 3000",
+    "sender:runtime:jetson:ensure": "bash ./scripts/ensure_jetson_sender_runtime.sh",
+    "sender:runtime:jetson:restart": "NEVEX_XR_SENDER_FORCE_RESTART=1 bash ./scripts/ensure_jetson_sender_runtime.sh",
     "sender:runtime:jetson:576p60": "node ./scripts/jetson_sender_runtime.mjs --provider camera --capture-backend jetson --jetson-preview-enabled true --jetson-profile headset_preview_576p60 --fps 60 --image-mode binary_frame",
     "sender:runtime:jetson:576p60:bringup": "node ./scripts/jetson_sender_runtime.mjs --provider camera --capture-backend jetson --jetson-preview-enabled true --jetson-profile headset_preview_576p60 --fps 60 --image-mode binary_frame --health-log --health-log-interval-ms 3000",
     "sender:runtime:jetson:540p60": "node ./scripts/jetson_sender_runtime.mjs --provider camera --capture-backend jetson --jetson-preview-enabled true --jetson-profile headset_preview_540p60 --fps 60 --image-mode binary_frame",

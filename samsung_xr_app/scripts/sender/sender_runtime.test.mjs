@@ -6,12 +6,14 @@ let activeFrameProvider;
 
 vi.mock("./frame_provider_factory.mjs", () => {
   return {
-    createFrameProvider: () => {
+    createFrameProvider: (config) => {
       if (!activeFrameProvider) {
         throw new Error("No test frame provider configured.");
       }
 
-      return activeFrameProvider;
+      return typeof activeFrameProvider === "function"
+        ? activeFrameProvider(config)
+        : activeFrameProvider;
     },
   };
 });
@@ -325,7 +327,11 @@ describe("sender runtime", () => {
       throw new Error("Expected a TCP server address.");
     }
 
-    const socket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`);
+    const socket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`, {
+      headers: {
+        "x-forwarded-for": "192.168.1.235",
+      },
+    });
     const messages = [];
 
     socket.on("message", (data) => {
@@ -393,7 +399,11 @@ describe("sender runtime", () => {
       throw new Error("Expected a TCP server address.");
     }
 
-    const socket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`);
+    const socket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`, {
+      headers: {
+        "x-forwarded-for": "192.168.1.235",
+      },
+    });
     const jsonMessages = [];
     const binaryMessages = [];
 
@@ -511,6 +521,406 @@ describe("sender runtime", () => {
       }),
     ).toBe(false);
 
+    await closeServer(server);
+  });
+
+  it("keeps preview single-owner by downgrading loopback and later non-owner clients", async () => {
+    const previewModeByConnection = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    activeFrameProvider = (config) => {
+      previewModeByConnection.push(Boolean(config.jetsonPreviewEnabled));
+      return config.jetsonPreviewEnabled
+        ? createJetsonPreviewBridgeProvider()
+        : createJetsonControlPlaneProvider();
+    };
+
+    const server = await startJetsonSenderPrototype(
+      createRuntimeConfig({
+        captureBackend: "jetson",
+        jetsonPreviewEnabled: true,
+        fps: 4,
+      }),
+    );
+    await waitForServerListening(server);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected a TCP server address.");
+    }
+
+    const loopbackSocket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`);
+    const loopbackMessages = [];
+    loopbackSocket.on("message", (data) => {
+      loopbackMessages.push(JSON.parse(data.toString("utf8")));
+    });
+    await new Promise((resolve, reject) => {
+      loopbackSocket.once("open", resolve);
+      loopbackSocket.once("error", reject);
+    });
+    await waitFor(() => {
+      return loopbackMessages.some((message) => message.messageType === "source_status");
+    }, 3000);
+
+    const xrSocket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`, {
+      headers: {
+        "x-forwarded-for": "192.168.1.235",
+      },
+    });
+    const xrMessages = [];
+    xrSocket.on("message", (data) => {
+      xrMessages.push(JSON.parse(data.toString("utf8")));
+    });
+    await new Promise((resolve, reject) => {
+      xrSocket.once("open", resolve);
+      xrSocket.once("error", reject);
+    });
+    await waitFor(() => {
+      return xrMessages.some((message) => message.messageType === "stereo_frame");
+    }, 3000);
+
+    const secondRemoteSocket = new WebSocket(
+      `ws://127.0.0.1:${address.port}/jetson/messages`,
+      {
+        headers: {
+          "x-forwarded-for": "192.168.1.236",
+        },
+      },
+    );
+    const secondRemoteMessages = [];
+    secondRemoteSocket.on("message", (data) => {
+      secondRemoteMessages.push(JSON.parse(data.toString("utf8")));
+    });
+    await new Promise((resolve, reject) => {
+      secondRemoteSocket.once("open", resolve);
+      secondRemoteSocket.once("error", reject);
+    });
+    await waitFor(() => {
+      return secondRemoteMessages.some(
+        (message) => message.messageType === "source_status",
+      );
+    }, 3000);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 400);
+    });
+
+    expect(previewModeByConnection).toEqual([false, true, false]);
+    expect(
+      loopbackMessages.some((message) => message.messageType === "stereo_frame"),
+    ).toBe(false);
+    expect(
+      secondRemoteMessages.some((message) => message.messageType === "stereo_frame"),
+    ).toBe(false);
+    expect(
+      loopbackMessages.some((message) => {
+        return (
+          message.messageType === "capabilities" &&
+          message.payload?.stereoFormatNote?.includes("control-plane bridge")
+        );
+      }),
+    ).toBe(true);
+    expect(
+      xrMessages.some((message) => {
+        return (
+          message.messageType === "capabilities" &&
+          message.payload?.stereoFormatNote?.includes("preview bridge active")
+        );
+      }),
+    ).toBe(true);
+    expect(
+      secondRemoteMessages.some((message) => {
+        return (
+          message.messageType === "capabilities" &&
+          message.payload?.stereoFormatNote?.includes("control-plane bridge")
+        );
+      }),
+    ).toBe(true);
+
+    const logLines = logSpy.mock.calls.map((call) => call.join(" "));
+    expect(
+      logLines.some((line) => {
+        return (
+          line.includes("preview denied for 127.0.0.1:") &&
+          line.includes("loopback clients run control-plane only")
+        );
+      }),
+    ).toBe(true);
+    expect(
+      logLines.some((line) => {
+        return line.includes("preview ownership assigned to 192.168.1.235:");
+      }),
+    ).toBe(true);
+    expect(
+      logLines.some((line) => {
+        return (
+          line.includes("preview denied for 192.168.1.236:") &&
+          line.includes("preview owner already active (192.168.1.235:")
+        );
+      }),
+    ).toBe(true);
+
+    const loopbackClosed = new Promise((resolve) => {
+      loopbackSocket.once("close", resolve);
+    });
+    const xrClosed = new Promise((resolve) => {
+      xrSocket.once("close", resolve);
+    });
+    const secondRemoteClosed = new Promise((resolve) => {
+      secondRemoteSocket.once("close", resolve);
+    });
+    loopbackSocket.close();
+    xrSocket.close();
+    secondRemoteSocket.close();
+    await Promise.all([loopbackClosed, xrClosed, secondRemoteClosed]);
+    await closeServer(server);
+  });
+
+  it("releases preview ownership when the owner disconnects before first frame", async () => {
+    const previewModeByConnection = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    activeFrameProvider = (config) => {
+      previewModeByConnection.push(Boolean(config.jetsonPreviewEnabled));
+      return config.jetsonPreviewEnabled
+        ? createInitialFrameStallPreviewProvider()
+        : createJetsonControlPlaneProvider();
+    };
+
+    const server = await startJetsonSenderPrototype(
+      createRuntimeConfig({
+        captureBackend: "jetson",
+        jetsonPreviewEnabled: true,
+        fps: 4,
+      }),
+    );
+    await waitForServerListening(server);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected a TCP server address.");
+    }
+
+    const getLogLines = () => logSpy.mock.calls.map((call) => call.join(" "));
+
+    const firstSocket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`, {
+      headers: {
+        "x-forwarded-for": "192.168.1.235",
+      },
+    });
+    const firstMessages = [];
+    firstSocket.on("message", (data) => {
+      firstMessages.push(JSON.parse(data.toString("utf8")));
+    });
+    await new Promise((resolve, reject) => {
+      firstSocket.once("open", resolve);
+      firstSocket.once("error", reject);
+    });
+    await waitFor(() => firstMessages.length >= 3, 3000);
+
+    const firstClosed = new Promise((resolve) => {
+      firstSocket.once("close", resolve);
+    });
+    firstSocket.close();
+    await firstClosed;
+    await waitFor(() => {
+      return getLogLines().some((line) => {
+        return line.includes("preview ownership released from 192.168.1.235:");
+      });
+    }, 3000);
+
+    const secondSocket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`, {
+      headers: {
+        "x-forwarded-for": "192.168.1.236",
+      },
+    });
+    const secondMessages = [];
+    secondSocket.on("message", (data) => {
+      secondMessages.push(JSON.parse(data.toString("utf8")));
+    });
+    await new Promise((resolve, reject) => {
+      secondSocket.once("open", resolve);
+      secondSocket.once("error", reject);
+    });
+    await waitFor(() => secondMessages.length >= 3, 3000);
+
+    expect(previewModeByConnection).toEqual([true, true]);
+    expect(
+      firstMessages.some((message) => {
+        return (
+          message.messageType === "capabilities" &&
+          message.payload?.stereoFormatNote?.includes("preview bridge active")
+        );
+      }),
+    ).toBe(true);
+    expect(
+      secondMessages.some((message) => {
+        return (
+          message.messageType === "capabilities" &&
+          message.payload?.stereoFormatNote?.includes("preview bridge active")
+        );
+      }),
+    ).toBe(true);
+    expect(
+      getLogLines().some((line) => {
+        return line.includes("preview ownership assigned to 192.168.1.235:");
+      }),
+    ).toBe(true);
+    expect(
+      getLogLines().some((line) => {
+        return line.includes("preview ownership assigned to 192.168.1.236:");
+      }),
+    ).toBe(true);
+    expect(
+      getLogLines().some((line) => {
+        return line.includes("preview denied for 192.168.1.236:");
+      }),
+    ).toBe(false);
+
+    const errorLines = errorSpy.mock.calls.map((call) => {
+      return call
+        .map((entry) => {
+          return entry instanceof Error ? entry.message : String(entry);
+        })
+        .join(" ");
+    });
+    expect(
+      errorLines.some((line) => line.includes("frame provider error")),
+    ).toBe(false);
+    expect(
+      errorLines.some((line) => {
+        return (
+          line.includes("Provider is not started.") ||
+          line.includes("Camera snapshot provider is not running.")
+        );
+      }),
+    ).toBe(false);
+
+    const secondClosed = new Promise((resolve) => {
+      secondSocket.once("close", resolve);
+    });
+    secondSocket.close();
+    await secondClosed;
+    await closeServer(server);
+  });
+
+  it("aborts late preview startup after disconnect and lets the next owner stream", async () => {
+    const previewModeByConnection = [];
+    let previewProviderConnectionCount = 0;
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    activeFrameProvider = (config) => {
+      previewModeByConnection.push(Boolean(config.jetsonPreviewEnabled));
+      if (!config.jetsonPreviewEnabled) {
+        return createJetsonControlPlaneProvider();
+      }
+
+      previewProviderConnectionCount += 1;
+      return previewProviderConnectionCount === 1
+        ? createSlowStartPreviewProvider()
+        : createJetsonPreviewBridgeProvider();
+    };
+
+    const server = await startJetsonSenderPrototype(
+      createRuntimeConfig({
+        captureBackend: "jetson",
+        jetsonPreviewEnabled: true,
+        fps: 4,
+      }),
+    );
+    await waitForServerListening(server);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected a TCP server address.");
+    }
+
+    const getLogLines = () => logSpy.mock.calls.map((call) => call.join(" "));
+
+    const firstSocket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`, {
+      headers: {
+        "x-forwarded-for": "192.168.1.235",
+      },
+    });
+    const firstMessages = [];
+    firstSocket.on("message", (data) => {
+      firstMessages.push(JSON.parse(data.toString("utf8")));
+    });
+    await new Promise((resolve, reject) => {
+      firstSocket.once("open", resolve);
+      firstSocket.once("error", reject);
+    });
+    await waitFor(() => firstMessages.length >= 2, 3000);
+
+    const firstClosed = new Promise((resolve) => {
+      firstSocket.once("close", resolve);
+    });
+    firstSocket.close();
+    await firstClosed;
+    await waitFor(() => {
+      return getLogLines().some((line) => {
+        return line.includes("preview ownership released from 192.168.1.235:");
+      });
+    }, 3000);
+
+    const secondSocket = new WebSocket(`ws://127.0.0.1:${address.port}/jetson/messages`, {
+      headers: {
+        "x-forwarded-for": "192.168.1.236",
+      },
+    });
+    const secondMessages = [];
+    secondSocket.on("message", (data) => {
+      secondMessages.push(JSON.parse(data.toString("utf8")));
+    });
+    await new Promise((resolve, reject) => {
+      secondSocket.once("open", resolve);
+      secondSocket.once("error", reject);
+    });
+    await waitFor(() => {
+      return secondMessages.some((message) => message.messageType === "stereo_frame");
+    }, 3000);
+
+    expect(previewModeByConnection).toEqual([true, true]);
+    expect(
+      getLogLines().some((line) => {
+        return line.includes("preview ownership assigned to 192.168.1.235:");
+      }),
+    ).toBe(true);
+    expect(
+      getLogLines().some((line) => {
+        return line.includes("preview ownership assigned to 192.168.1.236:");
+      }),
+    ).toBe(true);
+    expect(
+      getLogLines().some((line) => {
+        return line.includes("preview denied for 192.168.1.236:");
+      }),
+    ).toBe(false);
+    expect(
+      getLogLines().some((line) => {
+        return line.includes("provider ready for 192.168.1.235:");
+      }),
+    ).toBe(false);
+    expect(
+      secondMessages.some((message) => {
+        return (
+          message.messageType === "capabilities" &&
+          message.payload?.stereoFormatNote?.includes("preview bridge active")
+        );
+      }),
+    ).toBe(true);
+
+    const errorLines = errorSpy.mock.calls.map((call) => {
+      return call
+        .map((entry) => {
+          return entry instanceof Error ? entry.message : String(entry);
+        })
+        .join(" ");
+    });
+    expect(
+      errorLines.some((line) => line.includes("frame provider error")),
+    ).toBe(false);
+
+    const secondClosed = new Promise((resolve) => {
+      secondSocket.once("close", resolve);
+    });
+    secondSocket.close();
+    await secondClosed;
     await closeServer(server);
   });
 
@@ -1114,6 +1524,211 @@ function createJetsonPreviewBridgeProvider() {
       status.detailText = "Jetson preview live.";
       status.telemetryUpdatedAtMs = timestampMs;
       return createProviderFrame(frameIndex, timestampMs, baseFrameBytes);
+    },
+  };
+}
+
+function createInitialFrameStallPreviewProvider() {
+  let started = false;
+  let releasePendingCapture;
+  const status = {
+    providerType: "camera",
+    providerDisplayName: "Initial Frame Stall Preview Provider",
+    state: "idle",
+    detailText: "Idle",
+    lastError: undefined,
+    backendType: "jetson",
+    backendDisplayName: "Jetson Runtime Preview Bridge Backend",
+    backendState: "running",
+    lastCaptureTimestampMs: undefined,
+    lastCaptureError: undefined,
+    leftDevice: "/dev/video0",
+    rightDevice: "/dev/video1",
+    capturesAttempted: 0,
+    capturesSucceeded: 0,
+    capturesFailed: 0,
+    lastSuccessfulCaptureTime: undefined,
+    lastCaptureDurationMs: undefined,
+    averageCaptureDurationMs: undefined,
+    effectiveFrameIntervalMs: 500,
+    consecutiveFailureCount: 0,
+    startupValidated: true,
+    gstLaunchPath: "gst-launch-1.0",
+    captureHealthState: "healthy",
+    captureRetryCount: 0,
+    captureRetryDelayMs: 0,
+    recentRetryAttempts: 0,
+    currentRetryAttempt: 0,
+    transientFailureCount: 0,
+    recoveryCount: 0,
+    lastRecoveryTime: undefined,
+    lastTerminalFailureTime: undefined,
+    recentCaptureEvents: [],
+    telemetryUpdatedAtMs: Date.now(),
+    bridgeMode: "jetson_runtime_preview_bridge",
+    frameSourceMode: "camera",
+    frameSourceName: "jetson_runtime_preview",
+    runtimeProfileName: "headset_preview_720p60",
+    runtimeProfileType: "operational",
+    availableProfileNames: ["headset_preview_720p60", "low_latency_720p60"],
+    inputWidth: 1280,
+    inputHeight: 720,
+    outputWidth: 2560,
+    outputHeight: 720,
+    width: 1280,
+    height: 720,
+    outputMode: "fakesink",
+    effectiveFps: 60,
+    preflightOverallStatus: "pass",
+    preflightPassCount: 14,
+    preflightWarnCount: 0,
+    preflightFailCount: 0,
+    preflightCriticalFailCount: 0,
+  };
+
+  return {
+    async start() {
+      started = true;
+      status.state = "running";
+      status.detailText = "Jetson preview waiting for first frame.";
+      status.telemetryUpdatedAtMs = Date.now();
+    },
+    async stop() {
+      started = false;
+      status.state = "stopped";
+      status.detailText = "Jetson preview bridge stopped.";
+      status.telemetryUpdatedAtMs = Date.now();
+      releasePendingCapture?.();
+      releasePendingCapture = undefined;
+    },
+    getStatus() {
+      return { ...status };
+    },
+    shouldAutoSendFrames() {
+      return true;
+    },
+    async handleControlCommand() {
+      return {
+        handled: false,
+      };
+    },
+    async getNextStereoFrame() {
+      if (!started) {
+        throw new Error("Provider is not started.");
+      }
+
+      status.capturesAttempted += 1;
+      status.telemetryUpdatedAtMs = Date.now();
+      await new Promise((resolve) => {
+        releasePendingCapture = resolve;
+      });
+      releasePendingCapture = undefined;
+
+      if (!started) {
+        throw new Error("Provider is not started.");
+      }
+
+      throw new Error("Initial frame stall preview provider should stop before emitting.");
+    },
+  };
+}
+
+function createSlowStartPreviewProvider() {
+  let started = false;
+  let releasePendingStart;
+  const status = {
+    providerType: "camera",
+    providerDisplayName: "Slow Start Preview Provider",
+    state: "idle",
+    detailText: "Idle",
+    lastError: undefined,
+    backendType: "jetson",
+    backendDisplayName: "Jetson Runtime Preview Bridge Backend",
+    backendState: "running",
+    lastCaptureTimestampMs: undefined,
+    lastCaptureError: undefined,
+    leftDevice: "/dev/video0",
+    rightDevice: "/dev/video1",
+    capturesAttempted: 0,
+    capturesSucceeded: 0,
+    capturesFailed: 0,
+    lastSuccessfulCaptureTime: undefined,
+    lastCaptureDurationMs: undefined,
+    averageCaptureDurationMs: undefined,
+    effectiveFrameIntervalMs: 500,
+    consecutiveFailureCount: 0,
+    startupValidated: true,
+    gstLaunchPath: "gst-launch-1.0",
+    captureHealthState: "healthy",
+    captureRetryCount: 0,
+    captureRetryDelayMs: 0,
+    recentRetryAttempts: 0,
+    currentRetryAttempt: 0,
+    transientFailureCount: 0,
+    recoveryCount: 0,
+    lastRecoveryTime: undefined,
+    lastTerminalFailureTime: undefined,
+    recentCaptureEvents: [],
+    telemetryUpdatedAtMs: Date.now(),
+    bridgeMode: "jetson_runtime_preview_bridge",
+    frameSourceMode: "camera",
+    frameSourceName: "jetson_runtime_preview",
+    runtimeProfileName: "headset_preview_720p60",
+    runtimeProfileType: "operational",
+    availableProfileNames: ["headset_preview_720p60", "low_latency_720p60"],
+    inputWidth: 1280,
+    inputHeight: 720,
+    outputWidth: 2560,
+    outputHeight: 720,
+    width: 1280,
+    height: 720,
+    outputMode: "fakesink",
+    effectiveFps: 60,
+    preflightOverallStatus: "pass",
+    preflightPassCount: 14,
+    preflightWarnCount: 0,
+    preflightFailCount: 0,
+    preflightCriticalFailCount: 0,
+  };
+
+  return {
+    async start() {
+      started = true;
+      status.state = "starting";
+      status.detailText = "Jetson preview starting.";
+      status.telemetryUpdatedAtMs = Date.now();
+      await new Promise((resolve) => {
+        releasePendingStart = resolve;
+      });
+      releasePendingStart = undefined;
+      if (!started) {
+        return;
+      }
+      status.state = "running";
+      status.detailText = "Jetson preview live.";
+      status.telemetryUpdatedAtMs = Date.now();
+    },
+    async stop() {
+      started = false;
+      status.state = "stopped";
+      status.detailText = "Jetson preview bridge stopped.";
+      status.telemetryUpdatedAtMs = Date.now();
+      releasePendingStart?.();
+      releasePendingStart = undefined;
+    },
+    getStatus() {
+      return { ...status };
+    },
+    shouldAutoSendFrames() {
+      return true;
+    },
+    async handleControlCommand() {
+      return {
+        handled: false,
+      };
+    },
+    async getNextStereoFrame() {
+      throw new Error("Slow start preview provider should not emit frames.");
     },
   };
 }

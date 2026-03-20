@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shlex
 import signal
 import subprocess
 import sys
@@ -120,6 +121,13 @@ class _PreviewJpegPipelineVariant:
 
 
 @dataclass(frozen=True)
+class _PreviewPublisherProcessInfo:
+    pid: int
+    ppid: int
+    command_text: str
+
+
+@dataclass(frozen=True)
 class _PreviewFrameEmitTiming:
     emit_started_at_ns: int
     shared_memory_write_duration_ns: int | None
@@ -196,6 +204,7 @@ class PersistentStereoPreviewPublisher:
 
         self._emit_status("starting", "Starting Jetson preview publisher.")
         try:
+            self._cleanup_conflicting_preview_publishers()
             if self.shared_memory_writer is not None:
                 self.shared_memory_writer.open()
             self._start_pipeline_process()
@@ -226,6 +235,27 @@ class PersistentStereoPreviewPublisher:
 
         self._try_emit_status("stopped", "Jetson preview publisher stopped.")
         return 0
+
+    def _cleanup_conflicting_preview_publishers(self) -> None:
+        conflicting_processes = _list_preview_publisher_processes(
+            exclude_pid=os.getpid()
+        )
+        if not conflicting_processes:
+            return
+
+        self.logger.warning(
+            "Preview publisher found %s older instance(s); stopping them before Argus startup.",
+            len(conflicting_processes),
+        )
+        for process_info in conflicting_processes:
+            _terminate_preview_publisher_process(
+                process_info,
+                logger=self.logger,
+                shutdown_grace_seconds=self.config.runtime.shutdown_grace_seconds,
+            )
+
+        # Let Argus release the camera path before starting the new pipeline.
+        time.sleep(0.5)
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -1257,6 +1287,160 @@ def _env_var_enabled(env_var_name: str) -> bool:
 
     normalized_value = raw_value.strip().lower()
     return normalized_value not in {"", "0", "false", "no", "off"}
+
+
+def _list_preview_publisher_processes(
+    *, exclude_pid: int | None = None
+) -> list[_PreviewPublisherProcessInfo]:
+    result = subprocess.run(
+        ["ps", "-eo", "pid=,ppid=,args="],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return []
+
+    candidates: list[_PreviewPublisherProcessInfo] = []
+    for line in result.stdout.splitlines():
+        stripped_line = line.strip()
+        if not stripped_line:
+            continue
+
+        parts = stripped_line.split(None, 2)
+        if len(parts) != 3:
+            continue
+
+        pid_text, ppid_text, command_text = parts
+        try:
+            pid = int(pid_text)
+            ppid = int(ppid_text)
+        except ValueError:
+            continue
+        if exclude_pid is not None and pid == exclude_pid:
+            continue
+        if "app.py" not in command_text or PREVIEW_PUBLISHER_MODE not in command_text:
+            continue
+
+        try:
+            tokens = shlex.split(command_text)
+        except ValueError:
+            continue
+
+        if "--mode" not in tokens:
+            continue
+        mode_index = tokens.index("--mode")
+        if mode_index + 1 >= len(tokens) or tokens[mode_index + 1] != PREVIEW_PUBLISHER_MODE:
+            continue
+
+        candidates.append(
+            _PreviewPublisherProcessInfo(
+                pid=pid,
+                ppid=ppid,
+                command_text=command_text,
+            )
+        )
+
+    candidates.sort(key=lambda candidate: candidate.pid)
+    return candidates
+
+
+def _terminate_preview_publisher_process(
+    process_info: _PreviewPublisherProcessInfo,
+    *,
+    logger: Any,
+    shutdown_grace_seconds: float,
+) -> None:
+    child_pids = _list_direct_child_pids(process_info.pid)
+    logger.warning(
+        "Stopping older preview publisher instance pid=%s ppid=%s children=%s",
+        process_info.pid,
+        process_info.ppid,
+        ",".join(str(pid) for pid in child_pids) if child_pids else "none",
+    )
+
+    _send_signal_if_running(process_info.pid, signal.SIGINT)
+    if _wait_for_processes_to_exit(
+        [process_info.pid, *child_pids],
+        timeout_seconds=max(0.5, shutdown_grace_seconds),
+    ):
+        return
+
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        _send_signal_if_running(process_info.pid, sig)
+        for child_pid in child_pids:
+            _send_signal_if_running(child_pid, sig)
+        if _wait_for_processes_to_exit(
+            [process_info.pid, *child_pids],
+            timeout_seconds=1.0 if sig == signal.SIGTERM else 0.5,
+        ):
+            return
+
+    remaining_pids = [
+        pid for pid in [process_info.pid, *child_pids] if _process_is_running(pid)
+    ]
+    if remaining_pids:
+        logger.warning(
+            "Preview publisher cleanup left running process(es): %s",
+            ",".join(str(pid) for pid in remaining_pids),
+        )
+
+
+def _list_direct_child_pids(parent_pid: int) -> list[int]:
+    result = subprocess.run(
+        ["ps", "-o", "pid=", "--ppid", str(parent_pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return []
+
+    child_pids: list[int] = []
+    for line in result.stdout.splitlines():
+        stripped_line = line.strip()
+        if not stripped_line:
+            continue
+        try:
+            child_pids.append(int(stripped_line))
+        except ValueError:
+            continue
+    return child_pids
+
+
+def _send_signal_if_running(pid: int, sig: signal.Signals) -> None:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        return
+
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        return
+
+
+def _wait_for_processes_to_exit(pids: list[int], *, timeout_seconds: float) -> bool:
+    deadline = time.monotonic() + max(0.1, timeout_seconds)
+    while time.monotonic() < deadline:
+        if not any(_process_is_running(pid) for pid in pids):
+            return True
+        time.sleep(0.1)
+    return not any(_process_is_running(pid) for pid in pids)
+
+
+def _process_is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def _resolve_positive_int_env(env_var_name: str, *, default_value: int) -> int:

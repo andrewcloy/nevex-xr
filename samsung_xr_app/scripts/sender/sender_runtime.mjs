@@ -73,15 +73,20 @@ export async function startJetsonSenderRuntime(config) {
     path: config.path,
   });
   const activeConnectionShutdowns = new Set();
+  const previewOwnershipState = createPreviewOwnershipState();
   const signalHandlers = new Map();
   let signalShutdownPromise;
 
   server.on("connection", (socket, request) => {
+    const remoteAddress = resolveClientRemoteAddress(request);
     void handleClientConnection({
       socket,
       config,
-      remoteLabel: `${request.socket.remoteAddress ?? "unknown"}:${request.socket.remotePort ?? "?"}`,
+      connectionId: previewOwnershipState.nextConnectionId++,
+      remoteAddress,
+      remoteLabel: `${remoteAddress ?? "unknown"}:${request.socket.remotePort ?? "?"}`,
       activeConnectionShutdowns,
+      previewOwnershipState,
     }).catch((error) => {
       console.error("[sender-prototype] unhandled client connection error:", error);
     });
@@ -289,7 +294,23 @@ export async function runJetsonSenderRuntimeCli(
 }
 
 async function handleClientConnection(options) {
-  const { socket, config, remoteLabel, activeConnectionShutdowns } = options;
+  const {
+    socket,
+    config: baseConfig,
+    connectionId,
+    remoteAddress,
+    remoteLabel,
+    activeConnectionShutdowns,
+    previewOwnershipState,
+  } = options;
+  const previewAccess = resolvePreviewAccessForConnection({
+    config: baseConfig,
+    connectionId,
+    remoteAddress,
+    remoteLabel,
+    previewOwnershipState,
+  });
+  const config = previewAccess.connectionConfig;
   const frameProvider = createFrameProvider(config);
   const thermalFrameProvider = createThermalFrameProvider(config);
   const irIlluminatorController = createIrIlluminatorController(config);
@@ -304,9 +325,27 @@ async function handleClientConnection(options) {
   let clientShuttingDown = false;
   let shutdownPromise;
   let shutdownLogEmitted = false;
+  let lastSenderFrameReadyAtMs;
+  let senderObservedSendFps;
+  let lastPreviewFrameIdSent;
+  let previewOwnerClaimed = previewAccess.previewOwnerClaimed;
   const connectionStartedAtMs = Date.now();
 
   console.log(`[sender-prototype] client connected from ${remoteLabel}`);
+
+  const releasePreviewOwnership = (reason) => {
+    if (!previewOwnerClaimed) {
+      return;
+    }
+
+    releasePreviewOwnershipForConnection({
+      connectionId,
+      remoteLabel,
+      previewOwnershipState,
+      reason,
+    });
+    previewOwnerClaimed = false;
+  };
 
   const warnIfPayloadOversize = (byteSize) => {
     if (
@@ -398,6 +437,24 @@ async function handleClientConnection(options) {
     console.log(`[sender-prototype] client disconnected from ${remoteLabel}`);
   };
 
+  const stopClientResources = async () => {
+    await frameProvider.stop().catch(() => {});
+    await thermalFrameProvider?.stop().catch(() => {});
+    await irIlluminatorController.stop().catch(() => {});
+  };
+
+  const cleanupAfterDisconnectedStartup = async () => {
+    if (isClientConnectionActive()) {
+      return false;
+    }
+
+    clearScheduledFrame();
+    clearInterval(sourceStatusTimer);
+    clearInterval(healthLogTimer);
+    await stopClientResources();
+    return true;
+  };
+
   const shutdownClientConnection = async () => {
     if (shutdownPromise) {
       await shutdownPromise;
@@ -409,9 +466,8 @@ async function handleClientConnection(options) {
     clearInterval(sourceStatusTimer);
     clearInterval(healthLogTimer);
     shutdownPromise = (async () => {
-      await frameProvider.stop().catch(() => {});
-      await thermalFrameProvider?.stop().catch(() => {});
-      await irIlluminatorController.stop().catch(() => {});
+      await stopClientResources();
+      releasePreviewOwnership("connection_closed");
     })();
     try {
       await shutdownPromise;
@@ -421,6 +477,16 @@ async function handleClientConnection(options) {
   };
 
   activeConnectionShutdowns?.add(shutdownClientConnection);
+
+  socket.on("close", async () => {
+    await shutdownClientConnection();
+    emitShutdownLog();
+  });
+
+  socket.on("error", async (error) => {
+    await shutdownClientConnection();
+    emitShutdownLog(error);
+  });
 
   const sendSourceStatus = (overrides = {}, timestampMs = Date.now()) => {
     if (
@@ -544,6 +610,31 @@ async function handleClientConnection(options) {
         return undefined;
       }
       const senderFrameReadyAtMs = Date.now();
+      senderObservedSendFps = updateObservedFpsEstimate({
+        previousEstimate: senderObservedSendFps,
+        previousTimestampMs: lastSenderFrameReadyAtMs,
+        currentTimestampMs: senderFrameReadyAtMs,
+      });
+      lastSenderFrameReadyAtMs = senderFrameReadyAtMs;
+      const previewFrameId =
+        typeof providerFrame?.extras?.previewFrameId === "number" &&
+        Number.isFinite(providerFrame.extras.previewFrameId)
+          ? providerFrame.extras.previewFrameId
+          : undefined;
+      const previewFrameIdDeltaFromPreviousSend =
+        typeof previewFrameId === "number" &&
+        typeof lastPreviewFrameIdSent === "number" &&
+        Number.isFinite(lastPreviewFrameIdSent)
+          ? previewFrameId - lastPreviewFrameIdSent
+          : undefined;
+      const previewFrameGapFromPreviousSend =
+        typeof previewFrameIdDeltaFromPreviousSend === "number" &&
+        Number.isFinite(previewFrameIdDeltaFromPreviousSend)
+          ? Math.max(0, previewFrameIdDeltaFromPreviousSend - 1)
+          : undefined;
+      if (typeof previewFrameId === "number") {
+        lastPreviewFrameIdSent = previewFrameId;
+      }
       frameId += 1;
       sendSourceStatus(
         {
@@ -563,6 +654,9 @@ async function handleClientConnection(options) {
           additionalExtras: {
             senderFrameReadyAtMs,
             senderEnvelopeBuiltAtMs,
+            senderObservedSendFps,
+            previewFrameIdDeltaFromPreviousSend,
+            previewFrameGapFromPreviousSend,
           },
         }),
         {
@@ -912,13 +1006,25 @@ async function handleClientConnection(options) {
 
   try {
     await frameProvider.start();
+    if (await cleanupAfterDisconnectedStartup()) {
+      return;
+    }
     await thermalFrameProvider?.start();
+    if (await cleanupAfterDisconnectedStartup()) {
+      return;
+    }
     await irIlluminatorController.start();
+    if (await cleanupAfterDisconnectedStartup()) {
+      return;
+    }
     await applyConfiguredOperatorSettings({
       config,
       thermalFrameProvider,
       irIlluminatorController,
     });
+    if (await cleanupAfterDisconnectedStartup()) {
+      return;
+    }
     const providerStatus = frameProvider.getStatus();
     console.log(
       `[sender-prototype] provider ready for ${remoteLabel}: ${providerStatus.providerDisplayName}`,
@@ -953,6 +1059,7 @@ async function handleClientConnection(options) {
       );
     }
   } catch (error) {
+    releasePreviewOwnership("startup_failed");
     console.error(
       `[sender-prototype] provider startup error for ${remoteLabel}:`,
       error,
@@ -963,16 +1070,6 @@ async function handleClientConnection(options) {
     });
     sendProviderError(error, "Frame provider failed to start: ");
   }
-
-  socket.on("close", async () => {
-    await shutdownClientConnection();
-    emitShutdownLog();
-  });
-
-  socket.on("error", async (error) => {
-    await shutdownClientConnection();
-    emitShutdownLog(error);
-  });
 }
 
 function createStereoFramePayload(options) {
@@ -1064,6 +1161,129 @@ function annotateStereoFrameEnvelopeSendAt(envelope) {
     senderSocketSendAtMs: Date.now(),
   };
   return envelope;
+}
+
+function createPreviewOwnershipState() {
+  return {
+    nextConnectionId: 1,
+    ownerConnectionId: undefined,
+    ownerRemoteLabel: undefined,
+  };
+}
+
+function resolvePreviewAccessForConnection(options) {
+  const {
+    config,
+    connectionId,
+    remoteAddress,
+    remoteLabel,
+    previewOwnershipState,
+  } = options;
+  if (
+    config.provider !== "camera" ||
+    config.captureBackend !== "jetson" ||
+    !config.jetsonPreviewEnabled
+  ) {
+    return {
+      connectionConfig: config,
+      previewOwnerClaimed: false,
+    };
+  }
+
+  if (isLoopbackRemoteAddress(remoteAddress)) {
+    console.log(
+      `[sender-prototype] preview denied for ${remoteLabel}: loopback clients run control-plane only so a remote XR client can claim preview ownership.`,
+    );
+    return {
+      connectionConfig: {
+        ...config,
+        jetsonPreviewEnabled: false,
+      },
+      previewOwnerClaimed: false,
+    };
+  }
+
+  if (previewOwnershipState?.ownerConnectionId !== undefined) {
+    console.log(
+      `[sender-prototype] preview denied for ${remoteLabel}: preview owner already active (${previewOwnershipState.ownerRemoteLabel ?? "unknown"}); running control-plane only.`,
+    );
+    return {
+      connectionConfig: {
+        ...config,
+        jetsonPreviewEnabled: false,
+      },
+      previewOwnerClaimed: false,
+    };
+  }
+
+  if (previewOwnershipState) {
+    previewOwnershipState.ownerConnectionId = connectionId;
+    previewOwnershipState.ownerRemoteLabel = remoteLabel;
+  }
+  console.log(`[sender-prototype] preview ownership assigned to ${remoteLabel}.`);
+  return {
+    connectionConfig: config,
+    previewOwnerClaimed: true,
+  };
+}
+
+function releasePreviewOwnershipForConnection(options) {
+  const { connectionId, remoteLabel, previewOwnershipState, reason } = options;
+  if (
+    !previewOwnershipState ||
+    previewOwnershipState.ownerConnectionId !== connectionId
+  ) {
+    return;
+  }
+
+  const ownerRemoteLabel = previewOwnershipState.ownerRemoteLabel ?? remoteLabel;
+  previewOwnershipState.ownerConnectionId = undefined;
+  previewOwnershipState.ownerRemoteLabel = undefined;
+  console.log(
+    `[sender-prototype] preview ownership released from ${ownerRemoteLabel}${reason ? ` (${reason})` : ""}.`,
+  );
+}
+
+function resolveClientRemoteAddress(request) {
+  const forwardedAddress = extractForwardedClientAddress(
+    request?.headers?.["x-forwarded-for"],
+  );
+  if (forwardedAddress) {
+    return forwardedAddress;
+  }
+
+  return request?.socket?.remoteAddress ?? "unknown";
+}
+
+function extractForwardedClientAddress(forwardedHeader) {
+  if (typeof forwardedHeader === "string") {
+    return forwardedHeader
+      .split(",")
+      .map((value) => value.trim())
+      .find((value) => value.length > 0);
+  }
+
+  if (Array.isArray(forwardedHeader)) {
+    return forwardedHeader
+      .flatMap((entry) => entry.split(","))
+      .map((value) => value.trim())
+      .find((value) => value.length > 0);
+  }
+
+  return undefined;
+}
+
+function isLoopbackRemoteAddress(remoteAddress) {
+  if (typeof remoteAddress !== "string") {
+    return false;
+  }
+
+  const normalizedAddress = remoteAddress.trim().toLowerCase();
+  return (
+    normalizedAddress === "127.0.0.1" ||
+    normalizedAddress === "::1" ||
+    normalizedAddress === "::ffff:127.0.0.1"
+  );
 }
 
 async function captureThermalFrameSafely(options) {
@@ -1352,6 +1572,38 @@ function sanitizePrimitiveMetadataRecord(record) {
   }
 
   return sanitized;
+}
+
+function updateObservedFpsEstimate(options) {
+  const { previousEstimate, previousTimestampMs, currentTimestampMs } = options;
+  if (
+    typeof previousTimestampMs !== "number" ||
+    !Number.isFinite(previousTimestampMs) ||
+    typeof currentTimestampMs !== "number" ||
+    !Number.isFinite(currentTimestampMs)
+  ) {
+    return previousEstimate;
+  }
+
+  const intervalMs = currentTimestampMs - previousTimestampMs;
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+    return previousEstimate;
+  }
+
+  const instantFps = 1000 / intervalMs;
+  if (
+    typeof previousEstimate !== "number" ||
+    !Number.isFinite(previousEstimate) ||
+    previousEstimate <= 0
+  ) {
+    return roundToTwoDecimals(instantFps);
+  }
+
+  return roundToTwoDecimals((previousEstimate * 0.8) + (instantFps * 0.2));
+}
+
+function roundToTwoDecimals(value) {
+  return Math.round(value * 100) / 100;
 }
 
 function describeStereoFormatNote(config, providerStatus) {
