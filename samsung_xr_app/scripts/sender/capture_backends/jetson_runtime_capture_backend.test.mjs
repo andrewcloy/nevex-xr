@@ -13,6 +13,7 @@ import {
   encodePreviewSharedMemoryFrameMessage,
   encodePreviewStatusMessage,
 } from "./jetson_preview_publisher_stream_protocol.mjs";
+import { PreviewSharedMemoryStaleFrameError } from "./jetson_preview_shared_memory_transport.mjs";
 import { JetsonRuntimeCaptureBackend } from "./jetson_runtime_capture_backend.mjs";
 
 const CAPTURE_BACKENDS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -259,6 +260,71 @@ describe("JetsonRuntimeCaptureBackend", () => {
     await backend.stop();
   });
 
+  it("drops stale shared-memory waiter frames and resolves on the next preview frame", async () => {
+    const controlledPublisher = createControlledPreviewPublisherSpawnStub();
+    const backend = new JetsonRuntimeCaptureBackend(
+      {
+        jetsonRuntimeAppPath: "/repo/jetson_runtime/app.py",
+        jetsonRuntimeConfigPath: "/repo/jetson_runtime/config/camera_config.json",
+        jetsonRuntimePythonBin: "python3",
+        jetsonPreviewEnabled: true,
+        fps: 60,
+      },
+      {
+        execFileImpl: createExecFileStub([]),
+        spawnImpl: controlledPublisher.spawnImpl,
+        nowFn: () => 1710201600100,
+      },
+    );
+
+    await backend.start();
+
+    let readAttempts = 0;
+    backend.previewPublisher.sharedMemoryTransport = {
+      readFramePair() {
+        readAttempts += 1;
+        if (readAttempts === 1) {
+          throw new PreviewSharedMemoryStaleFrameError(
+            "Preview shared-memory slot generation mismatch. expected=1 actual=4",
+          );
+        }
+        return {
+          leftBytes: Buffer.from("left-preview-frame", "utf8"),
+          rightBytes: Buffer.from("right-preview-frame", "utf8"),
+        };
+      },
+      close() {},
+    };
+
+    const capturePromise = backend.captureStereoPair();
+    controlledPublisher.emitPreviewEvent(createPreviewPublisherFramePayload());
+    controlledPublisher.emitPreviewEvent(
+      createPreviewPublisherFramePayload({
+        frame_id: 2,
+        timestamp_ms: 1710201600017,
+        published_at_ms: 1710201600033,
+        left: {
+          sequence_id: 2,
+          received_at_ms: 1710201600017,
+        },
+        right: {
+          sequence_id: 2,
+          received_at_ms: 1710201600017,
+        },
+      }),
+    );
+
+    const capturedPair = await capturePromise;
+    const status = backend.getStatus();
+
+    expect(capturedPair.extras.previewFrameId).toBe(2);
+    expect(readAttempts).toBe(2);
+    expect(status.captureHealthState).toBe("healthy");
+    expect(status.detailText).toContain("Jetson preview live.");
+
+    await backend.stop();
+  });
+
   it("releases and restores preview publisher ownership around recording", async () => {
     const backend = new JetsonRuntimeCaptureBackend(
       {
@@ -435,6 +501,55 @@ function createSpawnStub(options = {}) {
       return true;
     };
     return child;
+  };
+}
+
+function createControlledPreviewPublisherSpawnStub() {
+  let previewChild;
+  let previewSharedMemoryArgs;
+
+  return {
+    spawnImpl: (_command, args) => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.exitCode = null;
+      child.signalCode = null;
+      const joined = args.join(" ");
+
+      if (joined.includes("stereo-preview-publisher")) {
+        previewChild = child;
+        previewSharedMemoryArgs = parsePreviewSharedMemoryArgs(args);
+        process.nextTick(() => {
+          child.stdout.write(
+            encodePreviewPublisherEvent(
+              createPreviewPublisherStatusEvent("starting"),
+              previewSharedMemoryArgs,
+            ),
+          );
+        });
+      }
+
+      child.kill = (signal) => {
+        child.signalCode = signal;
+        process.nextTick(() => {
+          child.stdout.end();
+          child.stderr.end();
+          child.exitCode = 0;
+          child.emit("close", 0, signal);
+        });
+        return true;
+      };
+      return child;
+    },
+    emitPreviewEvent(event) {
+      if (!previewChild) {
+        throw new Error("Preview publisher child is not ready.");
+      }
+      previewChild.stdout.write(
+        encodePreviewPublisherEvent(event, previewSharedMemoryArgs),
+      );
+    },
   };
 }
 

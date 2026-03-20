@@ -7,7 +7,10 @@ import { createImageFrameFromBuffer } from "../frame_provider_support.mjs";
 import { appendRecentCaptureEvent } from "../fault_injection.mjs";
 import { createCaptureBackendStatus } from "./capture_backend_contract.mjs";
 import { JetsonPreviewPublisherStreamParser } from "./jetson_preview_publisher_stream_protocol.mjs";
-import { JetsonPreviewSharedMemoryTransport } from "./jetson_preview_shared_memory_transport.mjs";
+import {
+  isRecoverablePreviewSharedMemoryReadError,
+  JetsonPreviewSharedMemoryTransport,
+} from "./jetson_preview_shared_memory_transport.mjs";
 
 const CAPTURE_BACKENDS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const XR_APP_ROOT = path.resolve(CAPTURE_BACKENDS_DIR, "..", "..", "..");
@@ -1200,6 +1203,27 @@ export class JetsonRuntimeCaptureBackend {
     this.previewPublisher.sharedMemoryTransport = undefined;
   }
 
+  handleRecoverablePreviewFrameReadError(error) {
+    if (!isRecoverablePreviewSharedMemoryReadError(error)) {
+      return false;
+    }
+
+    this.previewPublisher.state = "degraded";
+    this.previewPublisher.statusText =
+      "Jetson preview dropped a stale shared-memory frame and is waiting for a fresher synchronized frame pair.";
+    this.captureHealthState = "retrying";
+    this.updateStatus({
+      state: "running",
+      detailText: buildBridgePreviewLifecycleText(
+        this,
+        this.previewPublisher.statusText,
+      ),
+      lastError: undefined,
+      captureHealthState: this.captureHealthState,
+    });
+    return true;
+  }
+
   consumeLatestPreviewFramePair() {
     if (
       this.previewPublisher.latestFramePayload === undefined ||
@@ -1208,13 +1232,21 @@ export class JetsonRuntimeCaptureBackend {
       return undefined;
     }
 
+    let previewFramePair;
+    try {
+      previewFramePair = createPreviewFramePairFromPayload(
+        this.previewPublisher.latestFramePayload,
+        {
+          sharedMemoryTransport: this.previewPublisher.sharedMemoryTransport,
+        },
+      );
+    } catch (error) {
+      if (this.handleRecoverablePreviewFrameReadError(error)) {
+        return undefined;
+      }
+      throw error;
+    }
     this.previewPublisher.lastConsumedFrameId = this.previewPublisher.latestFrameId;
-    const previewFramePair = createPreviewFramePairFromPayload(
-      this.previewPublisher.latestFramePayload,
-      {
-        sharedMemoryTransport: this.previewPublisher.sharedMemoryTransport,
-      },
-    );
     this.previewBridgeProbe?.recordConsumedFrame({
       frameId: this.previewPublisher.latestFrameId,
       consumedAtMs: this.nowFn(),
@@ -1263,28 +1295,45 @@ export class JetsonRuntimeCaptureBackend {
         });
       }, resolvePreviewWaitTimeoutMs(this));
 
-      this.previewPublisher.pendingFrameWaiters.push({
-        resolve: (framePayload) => {
-          clearTimeout(stallTimer);
-          const previewFramePair = createPreviewFramePairFromPayload(framePayload, {
-            sharedMemoryTransport: this.previewPublisher.sharedMemoryTransport,
-          });
-          this.previewBridgeProbe?.recordConsumedFrame({
-            frameId:
-              typeof framePayload?.frame_id === "number" &&
-              Number.isFinite(framePayload.frame_id)
-                ? Math.max(0, Math.round(framePayload.frame_id))
-                : undefined,
-            consumedAtMs: this.nowFn(),
-            source: "waiter",
-          });
-          resolve(previewFramePair);
+      const waiter = {
+        resolve: (framePayload, frameId) => {
+          try {
+            const previewFramePair = createPreviewFramePairFromPayload(framePayload, {
+              sharedMemoryTransport: this.previewPublisher.sharedMemoryTransport,
+            });
+            if (typeof frameId === "number" && Number.isFinite(frameId)) {
+              this.previewPublisher.lastConsumedFrameId = frameId;
+            }
+            clearTimeout(stallTimer);
+            this.previewBridgeProbe?.recordConsumedFrame({
+              frameId:
+                typeof framePayload?.frame_id === "number" &&
+                Number.isFinite(framePayload.frame_id)
+                  ? Math.max(0, Math.round(framePayload.frame_id))
+                  : undefined,
+              consumedAtMs: this.nowFn(),
+              source: "waiter",
+            });
+            resolve(previewFramePair);
+          } catch (error) {
+            if (
+              this.handleRecoverablePreviewFrameReadError(error) &&
+              this.isRunning &&
+              !this.recordingState.active
+            ) {
+              this.previewPublisher.pendingFrameWaiters.push(waiter);
+              return;
+            }
+            clearTimeout(stallTimer);
+            reject(error);
+          }
         },
         reject: (error) => {
           clearTimeout(stallTimer);
           reject(error);
         },
-      });
+      };
+      this.previewPublisher.pendingFrameWaiters.push(waiter);
     });
   }
 
@@ -1502,15 +1551,12 @@ export class JetsonRuntimeCaptureBackend {
 
   resolvePendingPreviewFrameWaiters(framePayload, frameId) {
     const waiters = this.previewPublisher.pendingFrameWaiters.splice(0);
-    if (
-      waiters.length > 0 &&
-      typeof frameId === "number" &&
-      Number.isFinite(frameId)
-    ) {
-      this.previewPublisher.lastConsumedFrameId = frameId;
-    }
     for (const waiter of waiters) {
-      waiter.resolve(framePayload);
+      try {
+        waiter.resolve(framePayload, frameId);
+      } catch (error) {
+        waiter.reject(error);
+      }
     }
   }
 
