@@ -134,6 +134,19 @@ export interface CameraTelemetrySnapshot {
   readonly projectName?: string;
   readonly configPath?: string;
   readonly gstLaunchBinary?: string;
+  readonly timingDebugEnabled?: boolean;
+  readonly capturePtsAvailable?: boolean;
+  readonly capturePtsSource?: string;
+  readonly capturePtsMs?: number;
+  readonly previewReceivedMs?: number;
+  readonly publishedAtMs?: number;
+  readonly senderReceivedAtMs?: number;
+  readonly senderFrameReadyAtMs?: number;
+  readonly senderEnvelopeBuiltAtMs?: number;
+  readonly senderSocketSendAtMs?: number;
+  readonly browserMessageEventAtMs?: number;
+  readonly browserTransportReceivedAtMs?: number;
+  readonly viewerPresentedAtMs?: number;
   readonly telemetryUpdatedAtMs?: number;
   readonly telemetryCurrent?: boolean;
   readonly telemetryStaleThresholdMs?: number;
@@ -1040,6 +1053,37 @@ function extractCameraTelemetryFromMetadataExtras(
   const frameSourceName = readStringMetadata(extras["frameSourceName"]);
   const replayFrameId = readNumberMetadata(extras["replayFrameId"]);
   const replayLabel = readStringMetadata(extras["replayLabel"]);
+  const timingDebugEnabled = readBooleanMetadata(
+    extras["timingDebugEnabled"] ?? extras["previewTimingDebugEnabled"],
+  );
+  const capturePtsAvailable = readBooleanMetadata(
+    extras["capturePtsAvailable"] ?? extras["previewCapturePtsAvailable"],
+  );
+  const capturePtsSource = readStringMetadata(
+    extras["capturePtsSource"] ?? extras["previewCapturePtsSource"],
+  );
+  const capturePtsMs = readNumberMetadata(
+    extras["capturePtsMs"] ?? extras["previewCapturePtsMs"],
+  );
+  const previewReceivedMs = readNumberMetadata(extras["previewReceivedMs"]);
+  const publishedAtMs = readNumberMetadata(
+    extras["publishedAtMs"] ?? extras["previewPublisherPublishedAtMs"],
+  );
+  const senderReceivedAtMs = readNumberMetadata(
+    extras["senderReceivedAtMs"] ?? extras["previewSenderReceivedAtMs"],
+  );
+  const senderFrameReadyAtMs = readNumberMetadata(extras["senderFrameReadyAtMs"]);
+  const senderEnvelopeBuiltAtMs = readNumberMetadata(
+    extras["senderEnvelopeBuiltAtMs"],
+  );
+  const senderSocketSendAtMs = readNumberMetadata(extras["senderSocketSendAtMs"]);
+  const browserMessageEventAtMs = readNumberMetadata(
+    extras["browserMessageEventAtMs"],
+  );
+  const browserTransportReceivedAtMs = readNumberMetadata(
+    extras["browserTransportReceivedAtMs"],
+  );
+  const viewerPresentedAtMs = readNumberMetadata(extras["viewerPresentedAtMs"]);
   if (
     providerType !== "camera" &&
     !captureBackendName &&
@@ -1050,7 +1094,20 @@ function extractCameraTelemetryFromMetadataExtras(
     frameSourceMode === undefined &&
     frameSourceName === undefined &&
     replayFrameId === undefined &&
-    replayLabel === undefined
+    replayLabel === undefined &&
+    timingDebugEnabled === undefined &&
+    capturePtsAvailable === undefined &&
+    capturePtsSource === undefined &&
+    capturePtsMs === undefined &&
+    previewReceivedMs === undefined &&
+    publishedAtMs === undefined &&
+    senderReceivedAtMs === undefined &&
+    senderFrameReadyAtMs === undefined &&
+    senderEnvelopeBuiltAtMs === undefined &&
+    senderSocketSendAtMs === undefined &&
+    browserMessageEventAtMs === undefined &&
+    browserTransportReceivedAtMs === undefined &&
+    viewerPresentedAtMs === undefined
   ) {
     return undefined;
   }
@@ -1119,6 +1176,19 @@ function extractCameraTelemetryFromMetadataExtras(
       extras["replayScaledLoopDurationMs"],
     ),
     recentCaptureEvents: readRecentCaptureEventsMetadata(extras["recentCaptureEvents"]),
+    timingDebugEnabled,
+    capturePtsAvailable,
+    capturePtsSource,
+    capturePtsMs,
+    previewReceivedMs,
+    publishedAtMs,
+    senderReceivedAtMs,
+    senderFrameReadyAtMs,
+    senderEnvelopeBuiltAtMs,
+    senderSocketSendAtMs,
+    browserMessageEventAtMs,
+    browserTransportReceivedAtMs,
+    viewerPresentedAtMs,
     telemetryUpdatedAtMs: readNumberMetadata(extras["telemetryUpdatedAtMs"]),
     telemetryStaleThresholdMs: staleThresholdMs,
   };

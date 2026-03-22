@@ -37,6 +37,10 @@ const PREVIEW_BRIDGE_PROBE_TARGET_FRAMES_ENV_VAR =
 const PREVIEW_BRIDGE_PROBE_SUMMARY_PATH_ENV_VAR =
   "NEVEX_XR_SENDER_BRIDGE_PROBE_SUMMARY_PATH";
 const DEFAULT_PREVIEW_BRIDGE_PROBE_TARGET_FRAMES = 600;
+const PREVIEW_PUBLISHER_STREAM_HEADER_SIZE_BYTES = 10;
+const PREVIEW_PUBLISHER_STREAM_HEADER_PREVIEW_BYTES = 16;
+const PREVIEW_PUBLISHER_STARTUP_STDERR_PREVIEW_CHARS = 240;
+const STARTUP_PREFLIGHT_CACHE = new Map();
 
 const HANDLED_SESSION_ACTIONS = new Set([
   "start_recording",
@@ -47,6 +51,66 @@ const HANDLED_SESSION_ACTIONS = new Set([
   "capture_snapshot",
   "select_profile",
 ]);
+
+export function resetJetsonRuntimeStartupPreflightCacheForTests() {
+  STARTUP_PREFLIGHT_CACHE.clear();
+}
+
+function resolveStartupPreflightCacheKey(options) {
+  return JSON.stringify({
+    pythonBin: options.jetsonRuntimePythonBin,
+    appPath: options.jetsonRuntimeAppPath,
+    configPath: options.jetsonRuntimeConfigPath,
+    profile: options.jetsonRuntimeProfile ?? "",
+    previewEnabled: Boolean(options.jetsonPreviewEnabled),
+  });
+}
+
+function cloneJsonValue(value) {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  return JSON.parse(JSON.stringify(value));
+}
+
+function readCachedStartupPreflight(cacheKey) {
+  if (typeof cacheKey !== "string" || cacheKey.length === 0) {
+    return undefined;
+  }
+
+  const cachedEntry = STARTUP_PREFLIGHT_CACHE.get(cacheKey);
+  if (!cachedEntry) {
+    return undefined;
+  }
+
+  return {
+    report: cloneJsonValue(cachedEntry.report),
+    commandDurationMs: cachedEntry.commandDurationMs,
+  };
+}
+
+function writeCachedStartupPreflight(cacheKey, report, commandDurationMs) {
+  if (typeof cacheKey !== "string" || cacheKey.length === 0) {
+    return;
+  }
+
+  STARTUP_PREFLIGHT_CACHE.set(cacheKey, {
+    report: cloneJsonValue(report),
+    commandDurationMs:
+      typeof commandDurationMs === "number" && Number.isFinite(commandDurationMs)
+        ? commandDurationMs
+        : undefined,
+  });
+}
+
+function clearCachedStartupPreflight(cacheKey) {
+  if (typeof cacheKey !== "string" || cacheKey.length === 0) {
+    return;
+  }
+
+  STARTUP_PREFLIGHT_CACHE.delete(cacheKey);
+}
 
 export class JetsonRuntimeCaptureBackend {
   constructor(options, dependencies = {}) {
@@ -100,6 +164,7 @@ export class JetsonRuntimeCaptureBackend {
       completionHandled: false,
     };
     this.previewBridgeProbe = resolvePreviewBridgeProbe();
+    this.startupPreflightCacheKey = resolveStartupPreflightCacheKey(this.options);
 
     this.status = this.createStatus({
       state: "idle",
@@ -292,7 +357,14 @@ export class JetsonRuntimeCaptureBackend {
         this.options.jetsonRunPreflightOnStart &&
         this.options.jetsonPreviewEnabled
       ) {
-        await this.runPreflight();
+        const cachedStartupPreflight = readCachedStartupPreflight(
+          this.startupPreflightCacheKey,
+        );
+        if (cachedStartupPreflight) {
+          this.applyPreflightReport(cachedStartupPreflight.report, {
+            commandDurationMs: cachedStartupPreflight.commandDurationMs,
+          });
+        }
       }
       if (this.options.jetsonPreviewEnabled) {
         await this.startPreviewPublisher({
@@ -547,22 +619,49 @@ export class JetsonRuntimeCaptureBackend {
       },
     );
     const report = ensureObjectPayload(result.payload, "preflight report");
-    this.lastPreflightReport = report;
+    const commandDurationMs = this.nowFn() - commandStartedAtMs;
+    const appliedReport = this.applyPreflightReport(report, {
+      commandDurationMs,
+    });
+    if (
+      appliedReport.ok === true ||
+      appliedReport.overall_status === "warn"
+    ) {
+      writeCachedStartupPreflight(
+        this.startupPreflightCacheKey,
+        appliedReport,
+        commandDurationMs,
+      );
+    } else {
+      clearCachedStartupPreflight(this.startupPreflightCacheKey);
+    }
+    return appliedReport;
+  }
+
+  applyPreflightReport(report, options = {}) {
+    const normalizedReport = ensureObjectPayload(report, "preflight report");
+    const clonedReport = cloneJsonValue(normalizedReport);
+    this.lastPreflightReport = clonedReport;
     this.gstLaunchPath =
       this.effectiveConfig?.runtime?.gst_launch_binary ??
       this.status.gstLaunchPath ??
       undefined;
-    this.startupValidated = report.ok;
+    this.startupValidated = clonedReport.ok;
     this.captureHealthState = resolveHealthStateFromBridge(this);
     this.lastError =
-      report.ok || report.overall_status === "warn"
+      clonedReport.ok || clonedReport.overall_status === "warn"
         ? undefined
-        : `Jetson preflight reported ${report.overall_status}.`;
+        : `Jetson preflight reported ${clonedReport.overall_status}.`;
     this.lastTerminalFailureTime =
-      report.ok || report.overall_status === "warn"
+      clonedReport.ok || clonedReport.overall_status === "warn"
         ? this.lastTerminalFailureTime
         : this.nowFn();
-    this.lastCaptureDurationMs = this.nowFn() - commandStartedAtMs;
+    if (
+      typeof options.commandDurationMs === "number" &&
+      Number.isFinite(options.commandDurationMs)
+    ) {
+      this.lastCaptureDurationMs = options.commandDurationMs;
+    }
     this.updateStatus({
       state: "running",
       detailText: this.options.jetsonPreviewEnabled
@@ -572,7 +671,7 @@ export class JetsonRuntimeCaptureBackend {
       startupValidated: this.startupValidated,
       captureHealthState: this.captureHealthState,
     });
-    return report;
+    return clonedReport;
   }
 
   async refreshRuntimeIntrospection(options = {}) {
@@ -1014,6 +1113,7 @@ export class JetsonRuntimeCaptureBackend {
       "--mode",
       "stereo-preview-publisher",
       "--json",
+      "--skip-startup-preflight",
       "--preview-publish-fps",
       String(resolvePreviewPublisherFps(this)),
       ...sharedMemoryTransport.buildPublisherArgs(),
@@ -1042,6 +1142,12 @@ export class JetsonRuntimeCaptureBackend {
         });
       });
     });
+    const startupReason =
+      typeof options.reason === "string" && options.reason.length > 0
+        ? options.reason
+        : "startup";
+    const startupStartedAtMs = this.nowFn();
+    const startupTimeoutMs = resolvePreviewStartupTimeoutMs(this);
 
     this.previewPublisher = {
       ...this.previewPublisher,
@@ -1059,6 +1165,19 @@ export class JetsonRuntimeCaptureBackend {
       latestFramePayload: undefined,
       latestFrameId: 0,
       lastConsumedFrameId: 0,
+      startupReason,
+      startupStartedAtMs,
+      startupTimeoutMs,
+      startupStdoutBytesReceived: 0,
+      startupFirstStdoutAtMs: undefined,
+      startupFirstStdoutByteLength: undefined,
+      startupFirstStdoutHeaderText: undefined,
+      startupFirstParsedEventAtMs: undefined,
+      startupFirstParsedEventType: undefined,
+      startupFirstParsedPreviewState: undefined,
+      startupFirstParsedStatusText: undefined,
+      startupFirstStderrAtMs: undefined,
+      startupStderrBytesReceived: 0,
     };
     this.updateStatus({
       state: "running",
@@ -1071,12 +1190,14 @@ export class JetsonRuntimeCaptureBackend {
 
     if (child.stdout) {
       child.stdout.on("data", (chunk) => {
+        this.recordPreviewPublisherStdoutChunk(chunk);
         this.handlePreviewPublisherStdoutChunk(chunk);
       });
     }
     if (child.stderr) {
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk) => {
+        this.recordPreviewPublisherStderrChunk(chunk);
         this.previewPublisher.stderrBuffer += chunk;
       });
     }
@@ -1090,20 +1211,30 @@ export class JetsonRuntimeCaptureBackend {
       void this.handlePreviewPublisherProcessExit(code, signal);
     });
 
-    await Promise.race([
-      startupPromise,
-      new Promise((_, reject) => {
-        setTimeout(() => {
-          reject(
-            new Error(
-              `Jetson preview publisher did not report startup readiness within ${resolvePreviewStartupTimeoutMs(
-                this,
-              )}ms.`,
-            ),
-          );
-        }, resolvePreviewStartupTimeoutMs(this));
-      }),
-    ]);
+    let startupTimeoutHandle;
+    try {
+      await Promise.race([
+        startupPromise,
+        new Promise((_, reject) => {
+          startupTimeoutHandle = setTimeout(() => {
+            const diagnostics = buildPreviewPublisherStartupDiagnostics(this);
+            console.warn(
+              `[sender-preview-startup] startup timeout after ${startupTimeoutMs}ms: ${diagnostics}`,
+            );
+            reject(
+              new Error(
+                `Jetson preview publisher did not report startup readiness within ${startupTimeoutMs}ms. ${diagnostics}`,
+              ),
+            );
+          }, startupTimeoutMs);
+          startupTimeoutHandle.unref?.();
+        }),
+      ]);
+    } finally {
+      if (startupTimeoutHandle) {
+        clearTimeout(startupTimeoutHandle);
+      }
+    }
   }
 
   async stopPreviewPublisher(options = {}) {
@@ -1342,10 +1473,12 @@ export class JetsonRuntimeCaptureBackend {
     try {
       events = this.previewPublisher.streamParser.pushChunk(chunk);
     } catch (error) {
+      const diagnostics = buildPreviewPublisherStartupDiagnostics(this);
       const message =
         error instanceof Error
-          ? `Jetson preview publisher stream parse failed. ${error.message}`
-          : `Jetson preview publisher stream parse failed. ${String(error)}`;
+          ? `Jetson preview publisher stream parse failed. ${error.message} ${diagnostics}`
+          : `Jetson preview publisher stream parse failed. ${String(error)} ${diagnostics}`;
+      console.error(`[sender-preview-startup] stdout parse failure: ${diagnostics}`);
       this.lastError = message;
       this.captureHealthState = "terminal_failure";
       this.lastTerminalFailureTime = this.nowFn();
@@ -1370,6 +1503,7 @@ export class JetsonRuntimeCaptureBackend {
 
   handlePreviewPublisherEvent(payload) {
     const event = ensureObjectPayload(payload, "preview publisher event");
+    this.recordPreviewPublisherParsedEvent(event);
     if (!this.previewPublisher.startupReady) {
       this.previewPublisher.startupReady = true;
       this.previewPublisher.resolveStartup?.(event);
@@ -1471,6 +1605,89 @@ export class JetsonRuntimeCaptureBackend {
         frameId,
       );
     }
+  }
+
+  recordPreviewPublisherStdoutChunk(chunk) {
+    const normalizedChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (normalizedChunk.byteLength === 0) {
+      return;
+    }
+
+    this.previewPublisher.startupStdoutBytesReceived =
+      (this.previewPublisher.startupStdoutBytesReceived ?? 0) + normalizedChunk.byteLength;
+    if (this.previewPublisher.startupFirstStdoutAtMs !== undefined) {
+      return;
+    }
+
+    const elapsedMs = resolvePreviewPublisherStartupElapsedMs(this);
+    const headerText = describePreviewPublisherStartupHeader(normalizedChunk);
+    this.previewPublisher.startupFirstStdoutAtMs = elapsedMs;
+    this.previewPublisher.startupFirstStdoutByteLength = normalizedChunk.byteLength;
+    this.previewPublisher.startupFirstStdoutHeaderText = headerText;
+    console.log(
+      `[sender-preview-startup] first stdout chunk after ${formatPreviewPublisherStartupElapsedMs(
+        elapsedMs,
+      )}: reason=${this.previewPublisher.startupReason ?? "-"} pid=${
+        this.previewPublisher.child?.pid ?? "?"
+      } bytes=${normalizedChunk.byteLength} ${headerText}`,
+    );
+  }
+
+  recordPreviewPublisherStderrChunk(chunk) {
+    const normalizedChunk = typeof chunk === "string" ? chunk : String(chunk ?? "");
+    if (normalizedChunk.length === 0) {
+      return;
+    }
+
+    this.previewPublisher.startupStderrBytesReceived =
+      (this.previewPublisher.startupStderrBytesReceived ?? 0) +
+      Buffer.byteLength(normalizedChunk, "utf8");
+    if (this.previewPublisher.startupFirstStderrAtMs !== undefined) {
+      return;
+    }
+
+    const elapsedMs = resolvePreviewPublisherStartupElapsedMs(this);
+    this.previewPublisher.startupFirstStderrAtMs = elapsedMs;
+    console.log(
+      `[sender-preview-startup] first stderr chunk after ${formatPreviewPublisherStartupElapsedMs(
+        elapsedMs,
+      )}: reason=${this.previewPublisher.startupReason ?? "-"} pid=${
+        this.previewPublisher.child?.pid ?? "?"
+      } preview="${truncatePreviewPublisherStartupText(normalizedChunk)}"`,
+    );
+  }
+
+  recordPreviewPublisherParsedEvent(event) {
+    if (this.previewPublisher.startupFirstParsedEventAtMs !== undefined) {
+      return;
+    }
+
+    const elapsedMs = resolvePreviewPublisherStartupElapsedMs(this);
+    const eventType =
+      typeof event.event_type === "string" && event.event_type.length > 0
+        ? event.event_type
+        : "unknown";
+    const previewState =
+      typeof event.preview_state === "string" && event.preview_state.length > 0
+        ? event.preview_state
+        : undefined;
+    const statusText =
+      typeof event.status_text === "string" && event.status_text.length > 0
+        ? event.status_text
+        : undefined;
+    this.previewPublisher.startupFirstParsedEventAtMs = elapsedMs;
+    this.previewPublisher.startupFirstParsedEventType = eventType;
+    this.previewPublisher.startupFirstParsedPreviewState = previewState;
+    this.previewPublisher.startupFirstParsedStatusText = statusText;
+    console.log(
+      `[sender-preview-startup] startup ready after ${formatPreviewPublisherStartupElapsedMs(
+        elapsedMs,
+      )}: reason=${this.previewPublisher.startupReason ?? "-"} pid=${
+        this.previewPublisher.child?.pid ?? "?"
+      } event_type=${eventType} preview_state=${previewState ?? "-"} status="${
+        statusText ?? "-"
+      }"`,
+    );
   }
 
   async handlePreviewPublisherUnexpectedExit(error) {
@@ -1764,6 +1981,61 @@ function createPreviewFramePairFromPayload(previewPayload, options = {}) {
     Number.isFinite(previewPayload.sender_received_at_ms)
       ? previewPayload.sender_received_at_ms
       : undefined;
+  const timingDebugEnabled = previewPayload.timing_debug_enabled === true;
+  const previewReceivedMs =
+    typeof previewPayload.preview_received_ms === "number" &&
+    Number.isFinite(previewPayload.preview_received_ms)
+      ? previewPayload.preview_received_ms
+      : timestampMs;
+  const capturePtsMs =
+    typeof previewPayload.capture_pts_ms === "number" &&
+    Number.isFinite(previewPayload.capture_pts_ms)
+      ? previewPayload.capture_pts_ms
+      : undefined;
+  const capturePtsSource =
+    typeof previewPayload.capture_pts_source === "string" &&
+    previewPayload.capture_pts_source.length > 0
+      ? previewPayload.capture_pts_source
+      : undefined;
+  const capturePtsAvailable =
+    typeof previewPayload.capture_pts_available === "boolean"
+      ? previewPayload.capture_pts_available
+      : capturePtsMs !== undefined
+        ? true
+        : undefined;
+  const hasTimingDebugPayload =
+    timingDebugEnabled ||
+    typeof previewPayload.preview_received_ms === "number" ||
+    capturePtsMs !== undefined ||
+    capturePtsSource !== undefined ||
+    typeof capturePtsAvailable === "boolean";
+  const timingDebugExtras = hasTimingDebugPayload
+    ? {
+        timingDebugEnabled,
+        previewTimingDebugEnabled: timingDebugEnabled,
+        previewReceivedMs,
+        publishedAtMs,
+        senderReceivedAtMs,
+        ...(capturePtsMs !== undefined
+          ? {
+              capturePtsMs,
+              previewCapturePtsMs: capturePtsMs,
+            }
+          : {}),
+        ...(capturePtsSource !== undefined
+          ? {
+              capturePtsSource,
+              previewCapturePtsSource: capturePtsSource,
+            }
+          : {}),
+        ...(typeof capturePtsAvailable === "boolean"
+          ? {
+              capturePtsAvailable,
+              previewCapturePtsAvailable: capturePtsAvailable,
+            }
+          : {}),
+      }
+    : {};
   const previewFrameId =
     typeof previewPayload.frame_id === "number" &&
     Number.isFinite(previewPayload.frame_id)
@@ -1893,6 +2165,7 @@ function createPreviewFramePairFromPayload(previewPayload, options = {}) {
       previewCaptureDurationMs: previewPayload.capture_duration_ms,
       previewPublishFps: previewPayload.publish_fps,
       previewAvailabilityFpsObserved,
+      ...timingDebugExtras,
     },
   };
 }
@@ -2124,6 +2397,106 @@ function sanitizeText(value) {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 }
 
+function truncatePreviewPublisherStartupText(value) {
+  const sanitized = sanitizeText(value);
+  if (sanitized.length <= PREVIEW_PUBLISHER_STARTUP_STDERR_PREVIEW_CHARS) {
+    return sanitized;
+  }
+  return `${sanitized.slice(0, PREVIEW_PUBLISHER_STARTUP_STDERR_PREVIEW_CHARS - 3)}...`;
+}
+
+function formatPreviewPublisherStartupElapsedMs(value) {
+  return typeof value === "number" && Number.isFinite(value)
+    ? `${Math.max(0, Math.round(value))}ms`
+    : "-";
+}
+
+function resolvePreviewPublisherStartupElapsedMs(bridge) {
+  const startedAtMs = bridge.previewPublisher.startupStartedAtMs;
+  if (
+    typeof startedAtMs !== "number" ||
+    !Number.isFinite(startedAtMs) ||
+    startedAtMs <= 0
+  ) {
+    return undefined;
+  }
+
+  return Math.max(0, bridge.nowFn() - startedAtMs);
+}
+
+function describePreviewPublisherStartupHeader(chunk) {
+  const normalizedChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  const headerPreviewHex = normalizedChunk
+    .subarray(0, Math.min(normalizedChunk.byteLength, PREVIEW_PUBLISHER_STREAM_HEADER_PREVIEW_BYTES))
+    .toString("hex");
+  if (normalizedChunk.byteLength < PREVIEW_PUBLISHER_STREAM_HEADER_SIZE_BYTES) {
+    return `header=partial bytes=${normalizedChunk.byteLength} hex=${headerPreviewHex || "-"}`;
+  }
+
+  const magic = normalizedChunk.subarray(0, 4).toString("ascii");
+  const version = normalizedChunk[4];
+  const messageType = normalizedChunk[5];
+  const payloadLength = normalizedChunk.readUInt32BE(6);
+  return [
+    `header_magic=${sanitizeText(magic) || "-"}`,
+    `header_version=${version}`,
+    `header_type=${describePreviewPublisherStreamMessageType(messageType)}`,
+    `header_payload_bytes=${payloadLength}`,
+    `header_hex=${headerPreviewHex || "-"}`,
+  ].join(" ");
+}
+
+function describePreviewPublisherStreamMessageType(messageType) {
+  switch (messageType) {
+    case 1:
+      return "preview_status(1)";
+    case 2:
+      return "preview_frame(2)";
+    case 3:
+      return "preview_frame_shared_memory(3)";
+    default:
+      return `unknown(${messageType})`;
+  }
+}
+
+function buildPreviewPublisherStartupDiagnostics(bridge) {
+  const parserBufferBytes =
+    bridge.previewPublisher?.streamParser?.buffer instanceof Buffer
+      ? bridge.previewPublisher.streamParser.buffer.byteLength
+      : undefined;
+  return [
+    `reason=${bridge.previewPublisher.startupReason ?? "-"}`,
+    `pid=${bridge.previewPublisher.child?.pid ?? "?"}`,
+    `alive=${bridge.previewPublisher.child ? "yes" : "no"}`,
+    `first_stdout_after=${formatPreviewPublisherStartupElapsedMs(
+      bridge.previewPublisher.startupFirstStdoutAtMs,
+    )}`,
+    `first_stdout_bytes=${
+      typeof bridge.previewPublisher.startupFirstStdoutByteLength === "number"
+        ? bridge.previewPublisher.startupFirstStdoutByteLength
+        : "-"
+    }`,
+    bridge.previewPublisher.startupFirstStdoutHeaderText ?? "header=none",
+    `stdout_bytes_total=${bridge.previewPublisher.startupStdoutBytesReceived ?? 0}`,
+    `parser_buffer_bytes=${
+      typeof parserBufferBytes === "number" ? parserBufferBytes : "-"
+    }`,
+    `first_event_after=${formatPreviewPublisherStartupElapsedMs(
+      bridge.previewPublisher.startupFirstParsedEventAtMs,
+    )}`,
+    `first_event_type=${bridge.previewPublisher.startupFirstParsedEventType ?? "-"}`,
+    `first_event_state=${bridge.previewPublisher.startupFirstParsedPreviewState ?? "-"}`,
+    `first_event_status="${bridge.previewPublisher.startupFirstParsedStatusText ?? "-"}"`,
+    `first_stderr_after=${formatPreviewPublisherStartupElapsedMs(
+      bridge.previewPublisher.startupFirstStderrAtMs,
+    )}`,
+    `stderr_bytes_total=${bridge.previewPublisher.startupStderrBytesReceived ?? 0}`,
+    `stderr_preview="${truncatePreviewPublisherStartupText(
+      bridge.previewPublisher.stderrBuffer,
+    ) || "-"}"`,
+  ].join(" ");
+}
+
 function createInitialPreviewPublisherState() {
   return {
     child: undefined,
@@ -2145,6 +2518,19 @@ function createInitialPreviewPublisherState() {
     resolveStartup: undefined,
     rejectStartup: undefined,
     startupPromise: undefined,
+    startupReason: undefined,
+    startupStartedAtMs: undefined,
+    startupTimeoutMs: undefined,
+    startupStdoutBytesReceived: 0,
+    startupFirstStdoutAtMs: undefined,
+    startupFirstStdoutByteLength: undefined,
+    startupFirstStdoutHeaderText: undefined,
+    startupFirstParsedEventAtMs: undefined,
+    startupFirstParsedEventType: undefined,
+    startupFirstParsedPreviewState: undefined,
+    startupFirstParsedStatusText: undefined,
+    startupFirstStderrAtMs: undefined,
+    startupStderrBytesReceived: 0,
   };
 }
 

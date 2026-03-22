@@ -547,6 +547,7 @@ export class StatusPanelController {
         `Last telemetry update: ${lastTelemetryUpdateText}`,
         `Telemetry stale threshold: ${telemetryStaleThresholdText}`,
         `Recent capture issues: ${recentCaptureEventsText}`,
+        ...buildFrameTimingStatusLines(diagnostics.cameraTelemetry),
         ...buildReplayStatusLines(diagnostics.cameraTelemetry),
         `Thermal: ${thermalAvailabilityText}`,
         `Thermal control: ${thermalControlAvailable ? "Available" : thermalControlDisabledReason ?? "Unavailable"}`,
@@ -956,6 +957,39 @@ function buildReplayStatusLines(
   ];
 }
 
+function buildFrameTimingStatusLines(
+  cameraTelemetry: CameraTelemetrySnapshot | undefined,
+): string[] {
+  if (!cameraTelemetry) {
+    return [];
+  }
+
+  return [
+    formatExactTimingLine("timingDebugEnabled", cameraTelemetry.timingDebugEnabled),
+    formatExactTimingLine("capturePtsAvailable", cameraTelemetry.capturePtsAvailable),
+    formatExactTimingLine("capturePtsSource", cameraTelemetry.capturePtsSource),
+    formatExactTimingLine("capturePtsMs", cameraTelemetry.capturePtsMs),
+    formatExactTimingLine("previewReceivedMs", cameraTelemetry.previewReceivedMs),
+    formatExactTimingLine("publishedAtMs", cameraTelemetry.publishedAtMs),
+    formatExactTimingLine("senderReceivedAtMs", cameraTelemetry.senderReceivedAtMs),
+    formatExactTimingLine("senderFrameReadyAtMs", cameraTelemetry.senderFrameReadyAtMs),
+    formatExactTimingLine(
+      "senderEnvelopeBuiltAtMs",
+      cameraTelemetry.senderEnvelopeBuiltAtMs,
+    ),
+    formatExactTimingLine("senderSocketSendAtMs", cameraTelemetry.senderSocketSendAtMs),
+    formatExactTimingLine(
+      "browserMessageEventAtMs",
+      cameraTelemetry.browserMessageEventAtMs,
+    ),
+    formatExactTimingLine(
+      "browserTransportReceivedAtMs",
+      cameraTelemetry.browserTransportReceivedAtMs,
+    ),
+    formatExactTimingLine("viewerPresentedAtMs", cameraTelemetry.viewerPresentedAtMs),
+  ].filter((line): line is string => typeof line === "string");
+}
+
 function formatRuntimeSourceModeText(
   cameraTelemetry: CameraTelemetrySnapshot | undefined,
 ): string {
@@ -1359,4 +1393,15 @@ function formatCompactStatusText(value: string, maximumLength = 72): string {
   const prefixLength = Math.max(18, Math.floor(maximumLength * 0.45));
   const suffixLength = Math.max(18, maximumLength - prefixLength - 3);
   return `${value.slice(0, prefixLength)}...${value.slice(-suffixLength)}`;
+}
+
+function formatExactTimingLine(
+  label: string,
+  value: string | number | boolean | undefined,
+): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  return `${label}: ${String(value)}`;
 }

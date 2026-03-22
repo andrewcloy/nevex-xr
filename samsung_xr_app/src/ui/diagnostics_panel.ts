@@ -681,6 +681,7 @@ export class DiagnosticsPanelController {
               `Telemetry freshness: ${cameraTelemetry.telemetryCurrentText}`,
               `Telemetry stale threshold: ${cameraTelemetry.telemetryStaleThresholdText}`,
               `Recent capture issues: ${cameraTelemetry.recentCaptureEventsText}`,
+              ...buildFrameTimingDiagnosticsLines(diagnostics.cameraTelemetry),
               `Replay source: ${cameraTelemetry.replaySourceIdentityText}`,
               `Replay loop: ${cameraTelemetry.replayLoopText}`,
               `Replay pair: ${cameraTelemetry.replayIndexText}`,
@@ -1136,4 +1137,48 @@ function formatRecentCaptureEvents(
         .join(" ");
     })
     .join(" | ");
+}
+
+function buildFrameTimingDiagnosticsLines(
+  cameraTelemetry: DiagnosticsSnapshot["cameraTelemetry"],
+): string[] {
+  if (!cameraTelemetry) {
+    return [];
+  }
+
+  return [
+    formatExactTimingLine("timingDebugEnabled", cameraTelemetry.timingDebugEnabled),
+    formatExactTimingLine("capturePtsAvailable", cameraTelemetry.capturePtsAvailable),
+    formatExactTimingLine("capturePtsSource", cameraTelemetry.capturePtsSource),
+    formatExactTimingLine("capturePtsMs", cameraTelemetry.capturePtsMs),
+    formatExactTimingLine("previewReceivedMs", cameraTelemetry.previewReceivedMs),
+    formatExactTimingLine("publishedAtMs", cameraTelemetry.publishedAtMs),
+    formatExactTimingLine("senderReceivedAtMs", cameraTelemetry.senderReceivedAtMs),
+    formatExactTimingLine("senderFrameReadyAtMs", cameraTelemetry.senderFrameReadyAtMs),
+    formatExactTimingLine(
+      "senderEnvelopeBuiltAtMs",
+      cameraTelemetry.senderEnvelopeBuiltAtMs,
+    ),
+    formatExactTimingLine("senderSocketSendAtMs", cameraTelemetry.senderSocketSendAtMs),
+    formatExactTimingLine(
+      "browserMessageEventAtMs",
+      cameraTelemetry.browserMessageEventAtMs,
+    ),
+    formatExactTimingLine(
+      "browserTransportReceivedAtMs",
+      cameraTelemetry.browserTransportReceivedAtMs,
+    ),
+    formatExactTimingLine("viewerPresentedAtMs", cameraTelemetry.viewerPresentedAtMs),
+  ].filter((line): line is string => typeof line === "string");
+}
+
+function formatExactTimingLine(
+  label: string,
+  value: string | number | boolean | undefined,
+): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  return `${label}: ${String(value)}`;
 }

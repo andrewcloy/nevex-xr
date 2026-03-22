@@ -154,6 +154,80 @@ describe("DiagnosticsStore", () => {
     diagnosticsStore.dispose();
   });
 
+  it("extracts timing debug metadata from live frame extras", () => {
+    const settingsStore = new SettingsStore({
+      sourceMode: "live",
+    });
+    const diagnosticsStore = new DiagnosticsStore(settingsStore);
+    const nowMs = Date.now();
+
+    diagnosticsStore.recordViewerSnapshot({
+      ...createViewerSnapshot({
+        sourceState: "running",
+        captureHealthState: "healthy",
+        telemetryReceivedAtMs: nowMs,
+        cameraTelemetryOverrides: {
+          captureBackendName: "jetson",
+          bridgeMode: "jetson_runtime_preview_bridge",
+          frameSourceMode: "camera",
+          frameSourceName: "jetson_runtime_preview",
+        },
+      }),
+      currentFrame: {
+        frameId: 77,
+        timestampMs: nowMs,
+        source: "live",
+        metadata: {
+          extras: {
+            providerType: "camera",
+            captureBackend: "jetson",
+            bridgeMode: "jetson_runtime_preview_bridge",
+            timingDebugEnabled: true,
+            capturePtsAvailable: true,
+            capturePtsSource: "gstreamer_buffer_pts_clock_mapped_ms",
+            capturePtsMs: 1710201599980,
+            previewReceivedMs: 1710201600000,
+            publishedAtMs: 1710201600002,
+            senderReceivedAtMs: 1710201600003,
+            senderFrameReadyAtMs: 1710201600004,
+            senderEnvelopeBuiltAtMs: 1710201600005,
+            senderSocketSendAtMs: 1710201600006,
+            browserMessageEventAtMs: 1710201600007,
+            browserTransportReceivedAtMs: 1710201600008,
+            viewerPresentedAtMs: 1710201600009,
+          },
+        },
+        left: createFrameEye("left"),
+        right: createFrameEye("right"),
+      },
+    });
+
+    expect(diagnosticsStore.getSnapshot().cameraTelemetry?.timingDebugEnabled).toBe(true);
+    expect(diagnosticsStore.getSnapshot().cameraTelemetry?.capturePtsAvailable).toBe(
+      true,
+    );
+    expect(diagnosticsStore.getSnapshot().cameraTelemetry?.capturePtsSource).toBe(
+      "gstreamer_buffer_pts_clock_mapped_ms",
+    );
+    expect(diagnosticsStore.getSnapshot().cameraTelemetry?.capturePtsMs).toBe(
+      1710201599980,
+    );
+    expect(diagnosticsStore.getSnapshot().cameraTelemetry?.previewReceivedMs).toBe(
+      1710201600000,
+    );
+    expect(diagnosticsStore.getSnapshot().cameraTelemetry?.senderSocketSendAtMs).toBe(
+      1710201600006,
+    );
+    expect(
+      diagnosticsStore.getSnapshot().cameraTelemetry?.browserTransportReceivedAtMs,
+    ).toBe(1710201600008);
+    expect(diagnosticsStore.getSnapshot().cameraTelemetry?.viewerPresentedAtMs).toBe(
+      1710201600009,
+    );
+
+    diagnosticsStore.dispose();
+  });
+
   it("surfaces runtime source mode, bridge mode, frame geometry, cadence, and fallback telemetry", () => {
     const settingsStore = new SettingsStore({
       sourceMode: "live",

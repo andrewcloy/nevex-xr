@@ -101,6 +101,65 @@ describe("StatusPanelController", () => {
     diagnosticsStore.dispose();
   });
 
+  it("surfaces timing debug extras from the live stereo frame path", () => {
+    const settingsStore = new SettingsStore({
+      sourceMode: "live",
+    });
+    const diagnosticsStore = new DiagnosticsStore(settingsStore);
+    const statusPanel = new StatusPanelController(
+      settingsStore,
+      diagnosticsStore,
+      createNoopActions(),
+    );
+    const telemetryReceivedAtMs = Date.now();
+
+    diagnosticsStore.recordViewerSnapshot(
+      createViewerSnapshot(
+        "running",
+        "healthy",
+        telemetryReceivedAtMs,
+        {
+          captureBackendName: "jetson",
+          bridgeMode: "jetson_runtime_preview_bridge",
+          frameSourceMode: "camera",
+          frameSourceName: "jetson_runtime_preview",
+        },
+        {
+          captureBackend: "jetson",
+          bridgeMode: "jetson_runtime_preview_bridge",
+          timingDebugEnabled: true,
+          capturePtsAvailable: true,
+          capturePtsSource: "gstreamer_buffer_pts_clock_mapped_ms",
+          capturePtsMs: 1710201599980,
+          previewReceivedMs: 1710201600000,
+          publishedAtMs: 1710201600002,
+          senderReceivedAtMs: 1710201600003,
+          senderSocketSendAtMs: 1710201600006,
+          browserTransportReceivedAtMs: 1710201600008,
+          viewerPresentedAtMs: 1710201600009,
+        },
+      ),
+    );
+
+    expect(statusPanel.getSnapshot().lines).toContain("timingDebugEnabled: true");
+    expect(statusPanel.getSnapshot().lines).toContain("capturePtsMs: 1710201599980");
+    expect(statusPanel.getSnapshot().lines).toContain(
+      "previewReceivedMs: 1710201600000",
+    );
+    expect(statusPanel.getSnapshot().lines).toContain(
+      "senderSocketSendAtMs: 1710201600006",
+    );
+    expect(statusPanel.getSnapshot().lines).toContain(
+      "browserTransportReceivedAtMs: 1710201600008",
+    );
+    expect(statusPanel.getSnapshot().lines).toContain(
+      "viewerPresentedAtMs: 1710201600009",
+    );
+
+    statusPanel.dispose();
+    diagnosticsStore.dispose();
+  });
+
   it("shows runtime source mode, bridge mode, backend, frame geometry, and fallback state", () => {
     const settingsStore = new SettingsStore({
       sourceMode: "live",

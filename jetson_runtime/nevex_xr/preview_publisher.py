@@ -43,6 +43,16 @@ PREVIEW_STAGE_PROBE_TARGET_FRAMES_ENV_VAR = "NEVEX_XR_PREVIEW_STAGE_PROBE_TARGET
 PREVIEW_STAGE_PROBE_SUMMARY_PATH_ENV_VAR = "NEVEX_XR_PREVIEW_STAGE_PROBE_SUMMARY_PATH"
 PREVIEW_STAGE_PROBE_DEFAULT_TARGET_FRAMES = 600
 PREVIEW_EMITTER_MIN_WAIT_SECONDS = 0.001
+PREVIEW_TIMING_DEBUG_ENV_VAR = "NEVEX_XR_PREVIEW_TIMING_DEBUG"
+PREVIEW_CAPTURE_PTS_DEBUG_ENV_VAR = "NEVEX_XR_PREVIEW_CAPTURE_PTS_DEBUG"
+PREVIEW_CAPTURE_PTS_SOURCE_UNAVAILABLE = (
+    "unavailable_current_gst_launch_fdsink_preview_path"
+)
+PREVIEW_CAPTURE_PTS_SOURCE_GSTREAMER_PTS = "gstreamer_buffer_pts_clock_mapped_ms"
+PREVIEW_CAPTURE_PTS_SOURCE_GSTREAMER_DTS = "gstreamer_buffer_dts_clock_mapped_ms"
+PREVIEW_APPSINK_PULL_TIMEOUT_SECONDS = 0.25
+PREVIEW_LEFT_APPSINK_NAME = "previewleftsink"
+PREVIEW_RIGHT_APPSINK_NAME = "previewrightsink"
 
 
 @dataclass(frozen=True)
@@ -101,6 +111,8 @@ class _EyeFrame:
     read_completed_at_ns: int | None = None
     parsed_at_ns: int | None = None
     recorded_at_ns: int | None = None
+    capture_pts_ms: int | None = None
+    capture_pts_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -170,6 +182,11 @@ class PersistentStereoPreviewPublisher:
         self.pipeline_process: subprocess.Popen[bytes] | None = None
         self.left_stream_fd: int | None = None
         self.right_stream_fd: int | None = None
+        self.gst = None
+        self.gst_pipeline = None
+        self.gst_bus = None
+        self.left_appsink = None
+        self.right_appsink = None
         self.threads: list[threading.Thread] = []
 
         self.left_sequence_id = 0
@@ -196,6 +213,23 @@ class PersistentStereoPreviewPublisher:
         self.preview_pipeline_variant = self.preview_pipeline_variants[0]
         self.single_eye_measurement_eye = _resolve_preview_single_eye_measurement_eye()
         self.stage_probe = _resolve_preview_stage_probe(logger=self.logger)
+        self.capture_pts_debug_enabled = _env_var_enabled(
+            PREVIEW_CAPTURE_PTS_DEBUG_ENV_VAR
+        )
+        self.timing_debug_enabled = _env_var_enabled(PREVIEW_TIMING_DEBUG_ENV_VAR) or (
+            self.capture_pts_debug_enabled
+        )
+        if self.capture_pts_debug_enabled:
+            self.logger.info(
+                "Jetson preview capture-PTS debug enabled: env=%s transport=python_gstreamer_appsink",
+                PREVIEW_CAPTURE_PTS_DEBUG_ENV_VAR,
+            )
+        if self.timing_debug_enabled:
+            self.logger.info(
+                "Jetson preview timing debug enabled: env=%s capture_pts_source=%s",
+                PREVIEW_TIMING_DEBUG_ENV_VAR,
+                PREVIEW_CAPTURE_PTS_SOURCE_UNAVAILABLE,
+            )
 
     def run(self) -> int:
         if platform.system() != "Linux":
@@ -207,19 +241,24 @@ class PersistentStereoPreviewPublisher:
             self._cleanup_conflicting_preview_publishers()
             if self.shared_memory_writer is not None:
                 self.shared_memory_writer.open()
-            self._start_pipeline_process()
+            if self.capture_pts_debug_enabled:
+                self._start_appsink_pipeline()
+            else:
+                self._start_pipeline_process()
             self._start_worker_threads()
 
             while not self.stop_event.is_set():
                 if self.fatal_error_message is not None:
                     raise RuntimeError(self.fatal_error_message)
-                if self.pipeline_process is not None:
+                if self.gst_pipeline is not None:
+                    self._poll_appsink_pipeline_bus(timeout_seconds=0.25)
+                elif self.pipeline_process is not None:
                     return_code = self.pipeline_process.poll()
                     if return_code is not None:
                         raise RuntimeError(
                             f"Jetson preview pipeline exited unexpectedly with code {return_code}.",
                         )
-                time.sleep(0.25)
+                    time.sleep(0.25)
             if self.fatal_error_message is not None:
                 raise RuntimeError(self.fatal_error_message)
         except KeyboardInterrupt:
@@ -275,6 +314,17 @@ class PersistentStereoPreviewPublisher:
                 except Exception:
                     self.pipeline_process.kill()
                     self.pipeline_process.wait(timeout=2)
+        self.pipeline_process = None
+
+        if self.gst_pipeline is not None and self.gst is not None:
+            try:
+                self.gst_pipeline.set_state(self.gst.State.NULL)
+            except Exception:
+                pass
+        self.gst_pipeline = None
+        self.gst_bus = None
+        self.left_appsink = None
+        self.right_appsink = None
 
         for stream_fd_name in ("left_stream_fd", "right_stream_fd"):
             stream_fd = getattr(self, stream_fd_name)
@@ -358,11 +408,30 @@ class PersistentStereoPreviewPublisher:
             os.close(right_write_fd)
 
     def _start_worker_threads(self) -> None:
-        self._start_thread("left-preview-reader", self._read_eye_stream, "left", self.left_stream_fd)
-        self._start_thread("right-preview-reader", self._read_eye_stream, "right", self.right_stream_fd)
+        if self.gst_pipeline is not None:
+            self._start_thread(
+                "left-preview-appsink", self._read_eye_appsink, "left", self.left_appsink
+            )
+            self._start_thread(
+                "right-preview-appsink",
+                self._read_eye_appsink,
+                "right",
+                self.right_appsink,
+            )
+        else:
+            self._start_thread(
+                "left-preview-reader", self._read_eye_stream, "left", self.left_stream_fd
+            )
+            self._start_thread(
+                "right-preview-reader",
+                self._read_eye_stream,
+                "right",
+                self.right_stream_fd,
+            )
         self._start_thread("preview-pairer", self._pair_frames_loop)
         self._start_thread("preview-emitter", self._emit_frames_loop)
-        self._start_thread("preview-stderr", self._stream_pipeline_stderr)
+        if self.pipeline_process is not None:
+            self._start_thread("preview-stderr", self._stream_pipeline_stderr)
 
     def _start_thread(self, name: str, target, *args) -> None:
         thread = threading.Thread(target=target, args=args, name=name, daemon=True)
@@ -548,6 +617,45 @@ class PersistentStereoPreviewPublisher:
             if not self.stop_event.is_set():
                 self._set_fatal_error(f"{eye} preview reader failed: {error}")
 
+    def _read_eye_appsink(self, eye: str, appsink: Any | None) -> None:
+        if appsink is None or self.gst is None:
+            self._set_fatal_error(f"{eye} preview appsink is unavailable.")
+            return
+
+        try:
+            while not self.stop_event.is_set():
+                sample = appsink.emit(
+                    "try-pull-sample",
+                    int(PREVIEW_APPSINK_PULL_TIMEOUT_SECONDS * 1_000_000_000),
+                )
+                if sample is None:
+                    continue
+                buffer = sample.get_buffer()
+                if buffer is None:
+                    continue
+                mapped_successfully, map_info = buffer.map(self.gst.MapFlags.READ)
+                if not mapped_successfully:
+                    raise RuntimeError("Could not map preview appsink buffer for reading.")
+                try:
+                    jpeg_bytes = bytes(map_info.data)
+                finally:
+                    buffer.unmap(map_info)
+                read_completed_at_ns = time.monotonic_ns()
+                capture_pts_ms, capture_pts_source = (
+                    self._resolve_buffer_capture_pts_debug_metadata(buffer)
+                )
+                self._record_eye_frame(
+                    eye,
+                    jpeg_bytes,
+                    read_completed_at_ns=read_completed_at_ns,
+                    parsed_at_ns=time.monotonic_ns(),
+                    capture_pts_ms=capture_pts_ms,
+                    capture_pts_source=capture_pts_source,
+                )
+        except Exception as error:
+            if not self.stop_event.is_set():
+                self._set_fatal_error(f"{eye} preview appsink reader failed: {error}")
+
     def _record_eye_frame(
         self,
         eye: str,
@@ -555,6 +663,8 @@ class PersistentStereoPreviewPublisher:
         *,
         read_completed_at_ns: int | None = None,
         parsed_at_ns: int | None = None,
+        capture_pts_ms: int | None = None,
+        capture_pts_source: str | None = None,
     ) -> None:
         received_at_ms = int(time.time() * 1000)
         recorded_at_ns = time.monotonic_ns()
@@ -570,6 +680,8 @@ class PersistentStereoPreviewPublisher:
                     read_completed_at_ns=read_completed_at_ns,
                     parsed_at_ns=parsed_at_ns,
                     recorded_at_ns=recorded_at_ns,
+                    capture_pts_ms=capture_pts_ms,
+                    capture_pts_source=capture_pts_source,
                 )
                 self.latest_left_frame = eye_frame
             else:
@@ -582,6 +694,8 @@ class PersistentStereoPreviewPublisher:
                     read_completed_at_ns=read_completed_at_ns,
                     parsed_at_ns=parsed_at_ns,
                     recorded_at_ns=recorded_at_ns,
+                    capture_pts_ms=capture_pts_ms,
+                    capture_pts_source=capture_pts_source,
                 )
                 self.latest_right_frame = eye_frame
             self.eye_condition.notify_all()
@@ -724,7 +838,6 @@ class PersistentStereoPreviewPublisher:
         emit_started_at_ns = time.monotonic_ns()
         left_metadata = self._build_eye_metadata(pair.left)
         right_metadata = self._build_eye_metadata(pair.right)
-        published_at_ms = int(time.time() * 1000)
         if self.shared_memory_writer is not None and self.shared_memory_config is not None:
             shared_memory_write_started_at_ns = time.monotonic_ns()
             shared_memory_metadata = self.shared_memory_writer.write_paired_frame(
@@ -734,6 +847,7 @@ class PersistentStereoPreviewPublisher:
                 right_jpeg_bytes=pair.right.jpeg_bytes,
             )
             shared_memory_write_completed_at_ns = time.monotonic_ns()
+            published_at_ms = int(time.time() * 1000)
             header = PreviewPublisherFrameHeader(
                 event_type=PREVIEW_FRAME_EVENT_TYPE,
                 mode=PREVIEW_PUBLISHER_MODE,
@@ -748,7 +862,11 @@ class PersistentStereoPreviewPublisher:
                 shared_memory=shared_memory_metadata,
             )
             frame_transport_write_started_at_ns = time.monotonic_ns()
-            self._write_message(encode_shared_memory_frame_message(header.to_dict()))
+            self._write_message(
+                encode_shared_memory_frame_message(
+                    self._build_frame_header_payload(header, pair)
+                )
+            )
             frame_emit_completed_at_ns = time.monotonic_ns()
             return _PreviewFrameEmitTiming(
                 emit_started_at_ns=emit_started_at_ns,
@@ -762,6 +880,7 @@ class PersistentStereoPreviewPublisher:
                 frame_emit_completed_at_ns=frame_emit_completed_at_ns,
             )
 
+        published_at_ms = int(time.time() * 1000)
         header = PreviewPublisherFrameHeader(
             event_type=PREVIEW_FRAME_EVENT_TYPE,
             mode=PREVIEW_PUBLISHER_MODE,
@@ -777,7 +896,7 @@ class PersistentStereoPreviewPublisher:
         frame_transport_write_started_at_ns = time.monotonic_ns()
         self._write_message(
             encode_frame_message(
-                header_payload=header.to_dict(),
+                header_payload=self._build_frame_header_payload(header, pair),
                 left_jpeg_bytes=pair.left.jpeg_bytes,
                 right_jpeg_bytes=pair.right.jpeg_bytes,
             ),
@@ -802,6 +921,279 @@ class PersistentStereoPreviewPublisher:
             image_height=self.config.camera.height,
             byte_size=len(eye_frame.jpeg_bytes),
         )
+
+    def _build_frame_header_payload(
+        self,
+        header: PreviewPublisherFrameHeader,
+        pair: _PairedPreviewFrame,
+    ) -> dict[str, Any]:
+        payload = header.to_dict()
+        if not self.timing_debug_enabled:
+            return payload
+
+        pair_capture_pts_ms = self._resolve_pair_capture_pts_ms(pair)
+        pair_capture_pts_source = self._resolve_pair_capture_pts_source(pair)
+        payload["timing_debug_enabled"] = True
+        payload["preview_received_ms"] = pair.timestamp_ms
+        payload["capture_pts_available"] = pair_capture_pts_ms is not None
+        payload["capture_pts_source"] = (
+            pair_capture_pts_source
+            if pair_capture_pts_ms is not None and pair_capture_pts_source is not None
+            else PREVIEW_CAPTURE_PTS_SOURCE_UNAVAILABLE
+        )
+        if pair_capture_pts_ms is not None:
+            payload["capture_pts_ms"] = pair_capture_pts_ms
+        if pair.left.capture_pts_ms is not None:
+            payload["left"]["captured_at"] = pair.left.capture_pts_ms
+        if pair.right.capture_pts_ms is not None:
+            payload["right"]["captured_at"] = pair.right.capture_pts_ms
+        return payload
+
+    def _resolve_pair_capture_pts_ms(self, pair: _PairedPreviewFrame) -> int | None:
+        capture_pts_values = [
+            eye_capture_pts_ms
+            for eye_capture_pts_ms in (
+                pair.left.capture_pts_ms,
+                pair.right.capture_pts_ms,
+            )
+            if eye_capture_pts_ms is not None
+        ]
+        if not capture_pts_values:
+            return None
+        return max(capture_pts_values)
+
+    def _resolve_pair_capture_pts_source(self, pair: _PairedPreviewFrame) -> str | None:
+        for eye_capture_pts_source in (
+            pair.left.capture_pts_source,
+            pair.right.capture_pts_source,
+        ):
+            if isinstance(eye_capture_pts_source, str) and eye_capture_pts_source != "":
+                return eye_capture_pts_source
+        return None
+
+    def _resolve_buffer_capture_pts_debug_metadata(
+        self, buffer: Any
+    ) -> tuple[int | None, str | None]:
+        if not self.capture_pts_debug_enabled:
+            return (None, None)
+        if self.gst is None or self.gst_pipeline is None:
+            return (None, None)
+
+        for timestamp_value, timestamp_source in (
+            (int(buffer.pts), PREVIEW_CAPTURE_PTS_SOURCE_GSTREAMER_PTS),
+            (int(buffer.dts), PREVIEW_CAPTURE_PTS_SOURCE_GSTREAMER_DTS),
+        ):
+            if timestamp_value == self.gst.CLOCK_TIME_NONE or timestamp_value < 0:
+                continue
+            capture_pts_ms = self._map_gst_running_time_to_epoch_ms(timestamp_value)
+            if capture_pts_ms is not None:
+                return (capture_pts_ms, timestamp_source)
+        return (None, None)
+
+    def _map_gst_running_time_to_epoch_ms(self, running_time_ns: int) -> int | None:
+        if self.gst is None or self.gst_pipeline is None:
+            return None
+        gst_clock = self.gst_pipeline.get_clock()
+        if gst_clock is None:
+            return None
+        base_time_ns = int(self.gst_pipeline.get_base_time())
+        if base_time_ns == self.gst.CLOCK_TIME_NONE or base_time_ns <= 0:
+            return None
+        clock_time_ns = int(gst_clock.get_time())
+        wall_clock_now_ns = time.time_ns()
+        absolute_capture_clock_time_ns = base_time_ns + running_time_ns
+        clock_to_epoch_offset_ns = wall_clock_now_ns - clock_time_ns
+        return int((absolute_capture_clock_time_ns + clock_to_epoch_offset_ns) / 1_000_000)
+
+    def _start_appsink_pipeline(self) -> None:
+        self.gst = _load_preview_gst_bindings()
+        pipeline_description = self._build_appsink_pipeline_description()
+        self.logger.info(
+            "Jetson preview appsink debug pipeline: %s",
+            pipeline_description,
+        )
+        try:
+            self.gst_pipeline = self.gst.parse_launch(pipeline_description)
+        except Exception as error:
+            raise RuntimeError(
+                f"Could not create the Jetson preview appsink pipeline: {error}"
+            ) from error
+        self.gst_bus = self.gst_pipeline.get_bus()
+        self.left_appsink = self.gst_pipeline.get_by_name(PREVIEW_LEFT_APPSINK_NAME)
+        self.right_appsink = self.gst_pipeline.get_by_name(PREVIEW_RIGHT_APPSINK_NAME)
+        if self.left_appsink is None or self.right_appsink is None:
+            raise RuntimeError("Jetson preview appsink pipeline is missing one or more eye sinks.")
+
+        for appsink in (self.left_appsink, self.right_appsink):
+            appsink.set_property("emit-signals", False)
+            appsink.set_property("sync", False)
+            appsink.set_property("max-buffers", 1)
+            appsink.set_property("drop", True)
+            if appsink.find_property("wait-on-eos") is not None:
+                appsink.set_property("wait-on-eos", False)
+            if appsink.find_property("enable-last-sample") is not None:
+                appsink.set_property("enable-last-sample", False)
+
+        state_change = self.gst_pipeline.set_state(self.gst.State.PLAYING)
+        if state_change == self.gst.StateChangeReturn.FAILURE:
+            raise RuntimeError("Jetson preview appsink pipeline failed to enter PLAYING state.")
+
+        startup_deadline = time.monotonic() + PREVIEW_PIPELINE_STARTUP_PROBE_SECONDS
+        while time.monotonic() < startup_deadline and not self.stop_event.is_set():
+            self._poll_appsink_pipeline_bus(timeout_seconds=0.1)
+            if self.fatal_error_message is not None:
+                raise RuntimeError(self.fatal_error_message)
+
+    def _build_appsink_pipeline_description(self) -> str:
+        caps = (
+            "video/x-raw(memory:NVMM),"
+            f"width={self.config.camera.width},"
+            f"height={self.config.camera.height},"
+            f"framerate={self.config.camera.framerate_fraction}"
+        )
+        if self.single_eye_measurement_eye is not None:
+            self.logger.info(
+                "Jetson preview appsink single-eye measurement mode: eye=%s sensor_id=%s env=%s mirrored_to_stereo_outputs=true",
+                self.single_eye_measurement_eye,
+                self._resolve_single_eye_measurement_sensor_id(),
+                PREVIEW_SINGLE_EYE_ENV_VAR,
+            )
+            tokens = self._build_single_eye_mirrored_appsink_pipeline_tokens(caps=caps)
+        else:
+            tokens = self._build_dual_eye_appsink_pipeline_tokens(caps=caps)
+        return " ".join(tokens)
+
+    def _build_dual_eye_appsink_pipeline_tokens(self, *, caps: str) -> list[str]:
+        return [
+            "nvarguscamerasrc",
+            f"sensor-id={self.config.camera.left_sensor_id}",
+            "!",
+            caps,
+            "!",
+            *self._build_preview_encoder_prefix(),
+            "!",
+            "queue",
+            "max-size-buffers=1",
+            "leaky=downstream",
+            "!",
+            self.preview_pipeline_variant.encoder_name,
+            f"quality={self.config.output.preview_jpeg_quality}",
+            "!",
+            "queue",
+            "max-size-buffers=1",
+            "leaky=downstream",
+            "!",
+            "appsink",
+            f"name={PREVIEW_LEFT_APPSINK_NAME}",
+            "emit-signals=false",
+            "sync=false",
+            "max-buffers=1",
+            "drop=true",
+            "wait-on-eos=false",
+            "nvarguscamerasrc",
+            f"sensor-id={self.config.camera.right_sensor_id}",
+            "!",
+            caps,
+            "!",
+            *self._build_preview_encoder_prefix(),
+            "!",
+            "queue",
+            "max-size-buffers=1",
+            "leaky=downstream",
+            "!",
+            self.preview_pipeline_variant.encoder_name,
+            f"quality={self.config.output.preview_jpeg_quality}",
+            "!",
+            "queue",
+            "max-size-buffers=1",
+            "leaky=downstream",
+            "!",
+            "appsink",
+            f"name={PREVIEW_RIGHT_APPSINK_NAME}",
+            "emit-signals=false",
+            "sync=false",
+            "max-buffers=1",
+            "drop=true",
+            "wait-on-eos=false",
+        ]
+
+    def _build_single_eye_mirrored_appsink_pipeline_tokens(self, *, caps: str) -> list[str]:
+        sensor_id = self._resolve_single_eye_measurement_sensor_id()
+        return [
+            "nvarguscamerasrc",
+            f"sensor-id={sensor_id}",
+            "!",
+            caps,
+            "!",
+            *self._build_preview_encoder_prefix(),
+            "!",
+            "queue",
+            "max-size-buffers=1",
+            "leaky=downstream",
+            "!",
+            self.preview_pipeline_variant.encoder_name,
+            f"quality={self.config.output.preview_jpeg_quality}",
+            "!",
+            "tee",
+            f"name={PREVIEW_SINGLE_EYE_TEE_NAME}",
+            "!",
+            "queue",
+            "max-size-buffers=1",
+            "leaky=downstream",
+            "!",
+            "appsink",
+            f"name={PREVIEW_LEFT_APPSINK_NAME}",
+            "emit-signals=false",
+            "sync=false",
+            "max-buffers=1",
+            "drop=true",
+            "wait-on-eos=false",
+            f"{PREVIEW_SINGLE_EYE_TEE_NAME}.",
+            "!",
+            "queue",
+            "max-size-buffers=1",
+            "leaky=downstream",
+            "!",
+            "appsink",
+            f"name={PREVIEW_RIGHT_APPSINK_NAME}",
+            "emit-signals=false",
+            "sync=false",
+            "max-buffers=1",
+            "drop=true",
+            "wait-on-eos=false",
+        ]
+
+    def _poll_appsink_pipeline_bus(self, *, timeout_seconds: float) -> None:
+        if self.gst is None or self.gst_bus is None:
+            time.sleep(timeout_seconds)
+            return
+        timeout_ns = int(max(0.0, timeout_seconds) * 1_000_000_000)
+        message_types = (
+            self.gst.MessageType.ERROR
+            | self.gst.MessageType.EOS
+            | self.gst.MessageType.WARNING
+        )
+        message = self.gst_bus.timed_pop_filtered(timeout_ns, message_types)
+        while message is not None:
+            if message.type == self.gst.MessageType.ERROR:
+                error, debug_text = message.parse_error()
+                details = f" {debug_text}" if debug_text else ""
+                self._set_fatal_error(
+                    f"Preview appsink pipeline error: {error.message}.{details}".strip()
+                )
+                return
+            if message.type == self.gst.MessageType.EOS:
+                self._set_fatal_error("Preview appsink pipeline reached EOS unexpectedly.")
+                return
+            if message.type == self.gst.MessageType.WARNING:
+                warning, debug_text = message.parse_warning()
+                if debug_text:
+                    self.logger.warning(
+                        "[preview-gst] %s (%s)", warning.message, debug_text
+                    )
+                else:
+                    self.logger.warning("[preview-gst] %s", warning.message)
+            message = self.gst_bus.timed_pop_filtered(0, message_types)
 
     def _stream_pipeline_stderr(self) -> None:
         if self.pipeline_process is None or self.pipeline_process.stderr is None:
@@ -1287,6 +1679,21 @@ def _env_var_enabled(env_var_name: str) -> bool:
 
     normalized_value = raw_value.strip().lower()
     return normalized_value not in {"", "0", "false", "no", "off"}
+
+
+def _load_preview_gst_bindings() -> Any:
+    try:
+        import gi  # type: ignore
+
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst  # type: ignore
+    except Exception as error:  # pragma: no cover - environment-dependent
+        raise RuntimeError(
+            "PyGObject Gst bindings are required for preview capture-PTS debug mode."
+        ) from error
+
+    Gst.init(None)
+    return Gst
 
 
 def _list_preview_publisher_processes(

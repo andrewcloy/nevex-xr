@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  buildStereoFrameEnvelope,
   buildTransportStatusEnvelope,
   type JetsonMessageEnvelope,
 } from "./jetson_message_envelope";
@@ -23,6 +24,7 @@ import type {
   JetsonTransportErrorPayload,
   JetsonTransportStatusPayload,
 } from "./jetson_transport_payloads";
+import { createSampleJetsonStereoFramePayload } from "./jetson_transport_payloads";
 
 describe("JetsonWebSocketTransportClient", () => {
   afterEach(() => {
@@ -187,12 +189,130 @@ describe("JetsonWebSocketTransportClient", () => {
       "192.168.1.56:8090/jetson/messages",
     );
   });
+
+  it("preserves timing extras on binary stereo_frame messages", async () => {
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+
+    const originalCreateObjectUrl = (URL as typeof URL & {
+      createObjectURL?: (blob: Blob) => string;
+    }).createObjectURL;
+    const originalRevokeObjectUrl = (URL as typeof URL & {
+      revokeObjectURL?: (url: string) => void;
+    }).revokeObjectURL;
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      value: vi.fn((blob: Blob) => `blob:test/${blob.size}`),
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      value: vi.fn(),
+    });
+
+    try {
+      const target = new RecordingDispatchTarget();
+      const dispatcher = new JetsonMessageDispatcher(target);
+      const transportStatuses: JetsonTransportStatusPayload[] = [];
+      const transportErrors: JetsonTransportErrorPayload[] = [];
+      const sockets: FakeWebSocket[] = [];
+      const client = new JetsonWebSocketTransportClient({
+        dispatcher,
+        onTransportStatus: (payload) => {
+          transportStatuses.push(payload);
+        },
+        onTransportError: (payload) => {
+          transportErrors.push(payload);
+        },
+        createWebSocket: (url) => {
+          const socket = new FakeWebSocket(url);
+          sockets.push(socket);
+          return socket as unknown as WebSocket;
+        },
+      });
+
+      await client.connect(createConfig());
+      const socket = sockets[0];
+      socket.emitOpen();
+
+      const sourcePayload = createSampleJetsonStereoFramePayload(7, "jetson_test_stream");
+      const envelope = buildStereoFrameEnvelope(
+        {
+          ...sourcePayload,
+          extras: {
+            ...(sourcePayload.extras ?? {}),
+            timingDebugEnabled: true,
+            capturePtsAvailable: true,
+            capturePtsSource: "gstreamer_buffer_pts_clock_mapped_ms",
+            capturePtsMs: 1710201599980,
+            previewReceivedMs: 1710201600000,
+            publishedAtMs: 1710201600002,
+            senderReceivedAtMs: 1710201600003,
+            senderSocketSendAtMs: 1710201600006,
+          },
+          left: {
+            ...sourcePayload.left,
+            image: undefined,
+            metadata: {
+              mimeType: "image/jpeg",
+              byteSize: 4,
+            },
+          },
+          right: {
+            ...sourcePayload.right,
+            image: undefined,
+            metadata: {
+              mimeType: "image/jpeg",
+              byteSize: 5,
+            },
+          },
+        },
+        {
+          timestampMs: 1000,
+          sequence: 1,
+        },
+      );
+      socket.emitMessage(
+        createBinaryStereoFrameMessage({
+          envelope,
+          leftBytes: new Uint8Array([1, 2, 3, 4]),
+          rightBytes: new Uint8Array([9, 8, 7, 6, 5]),
+        }),
+      );
+      await flushMicrotasks();
+
+      expect(transportErrors).toEqual([]);
+      expect(getLast(transportStatuses)?.transportState).toBe("running");
+      expect(target.receivedFrames).toHaveLength(1);
+      expect(target.receivedFrames[0]?.extras?.capturePtsMs).toBe(1710201599980);
+      expect(target.receivedFrames[0]?.extras?.previewReceivedMs).toBe(
+        1710201600000,
+      );
+      expect(target.receivedFrames[0]?.extras?.senderSocketSendAtMs).toBe(
+        1710201600006,
+      );
+      expect(target.receivedFrames[0]?.extras?.browserTransportReceivedAtMs).toBeTypeOf(
+        "number",
+      );
+      expect(target.receivedFrames[0]?.left.image?.imageUrl).toBe("blob:test/4");
+      expect(target.receivedFrames[0]?.right.image?.imageUrl).toBe("blob:test/5");
+    } finally {
+      Object.defineProperty(URL, "createObjectURL", {
+        configurable: true,
+        value: originalCreateObjectUrl,
+      });
+      Object.defineProperty(URL, "revokeObjectURL", {
+        configurable: true,
+        value: originalRevokeObjectUrl,
+      });
+    }
+  });
 });
 
 class RecordingDispatchTarget implements JetsonMessageDispatchTarget {
   readonly receivedEnvelopeSequences: number[] = [];
 
   readonly receivedTransportStatuses: JetsonTransportStatusPayload[] = [];
+
+  readonly receivedFrames: JetsonStereoFramePayload[] = [];
 
   readonly receivedErrors: JetsonTransportErrorPayload[] = [];
 
@@ -213,7 +333,9 @@ class RecordingDispatchTarget implements JetsonMessageDispatchTarget {
 
   ingestSourceStatusPayload(_payload: JetsonSourceStatusPayload): void {}
 
-  ingestFramePayload(_payload: JetsonStereoFramePayload): void {}
+  ingestFramePayload(payload: JetsonStereoFramePayload): void {
+    this.receivedFrames.push(payload);
+  }
 
   ingestError(payload: JetsonTransportErrorPayload): void {
     this.receivedErrors.push(payload);
@@ -308,4 +430,36 @@ async function flushMicrotasks(): Promise<void> {
 
 function getLast<T>(values: readonly T[]): T | undefined {
   return values.length > 0 ? values[values.length - 1] : undefined;
+}
+
+function createBinaryStereoFrameMessage(options: {
+  readonly envelope: unknown;
+  readonly leftBytes: Uint8Array;
+  readonly rightBytes: Uint8Array;
+}): Uint8Array {
+  const headerBytes = new TextEncoder().encode(JSON.stringify(options.envelope));
+  const fixedHeaderSize = 20;
+  const output = new Uint8Array(
+    fixedHeaderSize +
+      headerBytes.byteLength +
+      options.leftBytes.byteLength +
+      options.rightBytes.byteLength,
+  );
+  const dataView = new DataView(output.buffer);
+
+  output.set(new TextEncoder().encode("JSBF"), 0);
+  dataView.setUint8(4, 1);
+  dataView.setUint8(5, 1);
+  dataView.setUint16(6, 0, false);
+  dataView.setUint32(8, headerBytes.byteLength, false);
+  dataView.setUint32(12, options.leftBytes.byteLength, false);
+  dataView.setUint32(16, options.rightBytes.byteLength, false);
+  output.set(headerBytes, fixedHeaderSize);
+  output.set(options.leftBytes, fixedHeaderSize + headerBytes.byteLength);
+  output.set(
+    options.rightBytes,
+    fixedHeaderSize + headerBytes.byteLength + options.leftBytes.byteLength,
+  );
+
+  return output;
 }
