@@ -7,7 +7,10 @@ import { createImageFrameFromBuffer } from "../frame_provider_support.mjs";
 import { appendRecentCaptureEvent } from "../fault_injection.mjs";
 import { createCaptureBackendStatus } from "./capture_backend_contract.mjs";
 import { JetsonPreviewPublisherStreamParser } from "./jetson_preview_publisher_stream_protocol.mjs";
-import { JetsonPreviewSharedMemoryTransport } from "./jetson_preview_shared_memory_transport.mjs";
+import {
+  isRecoverablePreviewSharedMemoryReadError,
+  JetsonPreviewSharedMemoryTransport,
+} from "./jetson_preview_shared_memory_transport.mjs";
 
 const CAPTURE_BACKENDS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const XR_APP_ROOT = path.resolve(CAPTURE_BACKENDS_DIR, "..", "..", "..");
@@ -28,6 +31,16 @@ const DEFAULT_JETSON_RUNTIME_CONFIG_PATH = path.resolve(
 const DEFAULT_JETSON_RUNTIME_PYTHON_BIN =
   process.platform === "win32" ? "python" : "python3";
 const DEFAULT_COMMAND_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
+const PREVIEW_BRIDGE_PROBE_ENABLED_ENV_VAR = "NEVEX_XR_SENDER_BRIDGE_PROBE";
+const PREVIEW_BRIDGE_PROBE_TARGET_FRAMES_ENV_VAR =
+  "NEVEX_XR_SENDER_BRIDGE_PROBE_TARGET_FRAMES";
+const PREVIEW_BRIDGE_PROBE_SUMMARY_PATH_ENV_VAR =
+  "NEVEX_XR_SENDER_BRIDGE_PROBE_SUMMARY_PATH";
+const DEFAULT_PREVIEW_BRIDGE_PROBE_TARGET_FRAMES = 600;
+const PREVIEW_PUBLISHER_STREAM_HEADER_SIZE_BYTES = 10;
+const PREVIEW_PUBLISHER_STREAM_HEADER_PREVIEW_BYTES = 16;
+const PREVIEW_PUBLISHER_STARTUP_STDERR_PREVIEW_CHARS = 240;
+const STARTUP_PREFLIGHT_CACHE = new Map();
 
 const HANDLED_SESSION_ACTIONS = new Set([
   "start_recording",
@@ -38,6 +51,66 @@ const HANDLED_SESSION_ACTIONS = new Set([
   "capture_snapshot",
   "select_profile",
 ]);
+
+export function resetJetsonRuntimeStartupPreflightCacheForTests() {
+  STARTUP_PREFLIGHT_CACHE.clear();
+}
+
+function resolveStartupPreflightCacheKey(options) {
+  return JSON.stringify({
+    pythonBin: options.jetsonRuntimePythonBin,
+    appPath: options.jetsonRuntimeAppPath,
+    configPath: options.jetsonRuntimeConfigPath,
+    profile: options.jetsonRuntimeProfile ?? "",
+    previewEnabled: Boolean(options.jetsonPreviewEnabled),
+  });
+}
+
+function cloneJsonValue(value) {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  return JSON.parse(JSON.stringify(value));
+}
+
+function readCachedStartupPreflight(cacheKey) {
+  if (typeof cacheKey !== "string" || cacheKey.length === 0) {
+    return undefined;
+  }
+
+  const cachedEntry = STARTUP_PREFLIGHT_CACHE.get(cacheKey);
+  if (!cachedEntry) {
+    return undefined;
+  }
+
+  return {
+    report: cloneJsonValue(cachedEntry.report),
+    commandDurationMs: cachedEntry.commandDurationMs,
+  };
+}
+
+function writeCachedStartupPreflight(cacheKey, report, commandDurationMs) {
+  if (typeof cacheKey !== "string" || cacheKey.length === 0) {
+    return;
+  }
+
+  STARTUP_PREFLIGHT_CACHE.set(cacheKey, {
+    report: cloneJsonValue(report),
+    commandDurationMs:
+      typeof commandDurationMs === "number" && Number.isFinite(commandDurationMs)
+        ? commandDurationMs
+        : undefined,
+  });
+}
+
+function clearCachedStartupPreflight(cacheKey) {
+  if (typeof cacheKey !== "string" || cacheKey.length === 0) {
+    return;
+  }
+
+  STARTUP_PREFLIGHT_CACHE.delete(cacheKey);
+}
 
 export class JetsonRuntimeCaptureBackend {
   constructor(options, dependencies = {}) {
@@ -90,6 +163,8 @@ export class JetsonRuntimeCaptureBackend {
       child: undefined,
       completionHandled: false,
     };
+    this.previewBridgeProbe = resolvePreviewBridgeProbe();
+    this.startupPreflightCacheKey = resolveStartupPreflightCacheKey(this.options);
 
     this.status = this.createStatus({
       state: "idle",
@@ -278,8 +353,18 @@ export class JetsonRuntimeCaptureBackend {
         refreshProfileCatalog: true,
         refreshProfileDescription: true,
       });
-      if (this.options.jetsonRunPreflightOnStart) {
-        await this.runPreflight();
+      if (
+        this.options.jetsonRunPreflightOnStart &&
+        this.options.jetsonPreviewEnabled
+      ) {
+        const cachedStartupPreflight = readCachedStartupPreflight(
+          this.startupPreflightCacheKey,
+        );
+        if (cachedStartupPreflight) {
+          this.applyPreflightReport(cachedStartupPreflight.report, {
+            commandDurationMs: cachedStartupPreflight.commandDurationMs,
+          });
+        }
       }
       if (this.options.jetsonPreviewEnabled) {
         await this.startPreviewPublisher({
@@ -334,6 +419,7 @@ export class JetsonRuntimeCaptureBackend {
     this.captureHealthState = "idle";
     this.currentRetryAttempt = 0;
     this.lastPreviewFramePair = undefined;
+    this.previewBridgeProbe?.flushSummary();
     this.updateStatus({
       state: "stopped",
       detailText: this.options.jetsonPreviewEnabled
@@ -533,22 +619,49 @@ export class JetsonRuntimeCaptureBackend {
       },
     );
     const report = ensureObjectPayload(result.payload, "preflight report");
-    this.lastPreflightReport = report;
+    const commandDurationMs = this.nowFn() - commandStartedAtMs;
+    const appliedReport = this.applyPreflightReport(report, {
+      commandDurationMs,
+    });
+    if (
+      appliedReport.ok === true ||
+      appliedReport.overall_status === "warn"
+    ) {
+      writeCachedStartupPreflight(
+        this.startupPreflightCacheKey,
+        appliedReport,
+        commandDurationMs,
+      );
+    } else {
+      clearCachedStartupPreflight(this.startupPreflightCacheKey);
+    }
+    return appliedReport;
+  }
+
+  applyPreflightReport(report, options = {}) {
+    const normalizedReport = ensureObjectPayload(report, "preflight report");
+    const clonedReport = cloneJsonValue(normalizedReport);
+    this.lastPreflightReport = clonedReport;
     this.gstLaunchPath =
       this.effectiveConfig?.runtime?.gst_launch_binary ??
       this.status.gstLaunchPath ??
       undefined;
-    this.startupValidated = report.ok;
+    this.startupValidated = clonedReport.ok;
     this.captureHealthState = resolveHealthStateFromBridge(this);
     this.lastError =
-      report.ok || report.overall_status === "warn"
+      clonedReport.ok || clonedReport.overall_status === "warn"
         ? undefined
-        : `Jetson preflight reported ${report.overall_status}.`;
+        : `Jetson preflight reported ${clonedReport.overall_status}.`;
     this.lastTerminalFailureTime =
-      report.ok || report.overall_status === "warn"
+      clonedReport.ok || clonedReport.overall_status === "warn"
         ? this.lastTerminalFailureTime
         : this.nowFn();
-    this.lastCaptureDurationMs = this.nowFn() - commandStartedAtMs;
+    if (
+      typeof options.commandDurationMs === "number" &&
+      Number.isFinite(options.commandDurationMs)
+    ) {
+      this.lastCaptureDurationMs = options.commandDurationMs;
+    }
     this.updateStatus({
       state: "running",
       detailText: this.options.jetsonPreviewEnabled
@@ -558,7 +671,7 @@ export class JetsonRuntimeCaptureBackend {
       startupValidated: this.startupValidated,
       captureHealthState: this.captureHealthState,
     });
-    return report;
+    return clonedReport;
   }
 
   async refreshRuntimeIntrospection(options = {}) {
@@ -1000,6 +1113,7 @@ export class JetsonRuntimeCaptureBackend {
       "--mode",
       "stereo-preview-publisher",
       "--json",
+      "--skip-startup-preflight",
       "--preview-publish-fps",
       String(resolvePreviewPublisherFps(this)),
       ...sharedMemoryTransport.buildPublisherArgs(),
@@ -1028,6 +1142,12 @@ export class JetsonRuntimeCaptureBackend {
         });
       });
     });
+    const startupReason =
+      typeof options.reason === "string" && options.reason.length > 0
+        ? options.reason
+        : "startup";
+    const startupStartedAtMs = this.nowFn();
+    const startupTimeoutMs = resolvePreviewStartupTimeoutMs(this);
 
     this.previewPublisher = {
       ...this.previewPublisher,
@@ -1045,6 +1165,19 @@ export class JetsonRuntimeCaptureBackend {
       latestFramePayload: undefined,
       latestFrameId: 0,
       lastConsumedFrameId: 0,
+      startupReason,
+      startupStartedAtMs,
+      startupTimeoutMs,
+      startupStdoutBytesReceived: 0,
+      startupFirstStdoutAtMs: undefined,
+      startupFirstStdoutByteLength: undefined,
+      startupFirstStdoutHeaderText: undefined,
+      startupFirstParsedEventAtMs: undefined,
+      startupFirstParsedEventType: undefined,
+      startupFirstParsedPreviewState: undefined,
+      startupFirstParsedStatusText: undefined,
+      startupFirstStderrAtMs: undefined,
+      startupStderrBytesReceived: 0,
     };
     this.updateStatus({
       state: "running",
@@ -1057,12 +1190,14 @@ export class JetsonRuntimeCaptureBackend {
 
     if (child.stdout) {
       child.stdout.on("data", (chunk) => {
+        this.recordPreviewPublisherStdoutChunk(chunk);
         this.handlePreviewPublisherStdoutChunk(chunk);
       });
     }
     if (child.stderr) {
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk) => {
+        this.recordPreviewPublisherStderrChunk(chunk);
         this.previewPublisher.stderrBuffer += chunk;
       });
     }
@@ -1076,20 +1211,30 @@ export class JetsonRuntimeCaptureBackend {
       void this.handlePreviewPublisherProcessExit(code, signal);
     });
 
-    await Promise.race([
-      startupPromise,
-      new Promise((_, reject) => {
-        setTimeout(() => {
-          reject(
-            new Error(
-              `Jetson preview publisher did not report startup readiness within ${resolvePreviewStartupTimeoutMs(
-                this,
-              )}ms.`,
-            ),
-          );
-        }, resolvePreviewStartupTimeoutMs(this));
-      }),
-    ]);
+    let startupTimeoutHandle;
+    try {
+      await Promise.race([
+        startupPromise,
+        new Promise((_, reject) => {
+          startupTimeoutHandle = setTimeout(() => {
+            const diagnostics = buildPreviewPublisherStartupDiagnostics(this);
+            console.warn(
+              `[sender-preview-startup] startup timeout after ${startupTimeoutMs}ms: ${diagnostics}`,
+            );
+            reject(
+              new Error(
+                `Jetson preview publisher did not report startup readiness within ${startupTimeoutMs}ms. ${diagnostics}`,
+              ),
+            );
+          }, startupTimeoutMs);
+          startupTimeoutHandle.unref?.();
+        }),
+      ]);
+    } finally {
+      if (startupTimeoutHandle) {
+        clearTimeout(startupTimeoutHandle);
+      }
+    }
   }
 
   async stopPreviewPublisher(options = {}) {
@@ -1189,6 +1334,27 @@ export class JetsonRuntimeCaptureBackend {
     this.previewPublisher.sharedMemoryTransport = undefined;
   }
 
+  handleRecoverablePreviewFrameReadError(error) {
+    if (!isRecoverablePreviewSharedMemoryReadError(error)) {
+      return false;
+    }
+
+    this.previewPublisher.state = "degraded";
+    this.previewPublisher.statusText =
+      "Jetson preview dropped a stale shared-memory frame and is waiting for a fresher synchronized frame pair.";
+    this.captureHealthState = "retrying";
+    this.updateStatus({
+      state: "running",
+      detailText: buildBridgePreviewLifecycleText(
+        this,
+        this.previewPublisher.statusText,
+      ),
+      lastError: undefined,
+      captureHealthState: this.captureHealthState,
+    });
+    return true;
+  }
+
   consumeLatestPreviewFramePair() {
     if (
       this.previewPublisher.latestFramePayload === undefined ||
@@ -1197,13 +1363,27 @@ export class JetsonRuntimeCaptureBackend {
       return undefined;
     }
 
+    let previewFramePair;
+    try {
+      previewFramePair = createPreviewFramePairFromPayload(
+        this.previewPublisher.latestFramePayload,
+        {
+          sharedMemoryTransport: this.previewPublisher.sharedMemoryTransport,
+        },
+      );
+    } catch (error) {
+      if (this.handleRecoverablePreviewFrameReadError(error)) {
+        return undefined;
+      }
+      throw error;
+    }
     this.previewPublisher.lastConsumedFrameId = this.previewPublisher.latestFrameId;
-    return createPreviewFramePairFromPayload(
-      this.previewPublisher.latestFramePayload,
-      {
-        sharedMemoryTransport: this.previewPublisher.sharedMemoryTransport,
-      },
-    );
+    this.previewBridgeProbe?.recordConsumedFrame({
+      frameId: this.previewPublisher.latestFrameId,
+      consumedAtMs: this.nowFn(),
+      source: "latest",
+    });
+    return previewFramePair;
   }
 
   async waitForNextPreviewFramePair() {
@@ -1246,20 +1426,45 @@ export class JetsonRuntimeCaptureBackend {
         });
       }, resolvePreviewWaitTimeoutMs(this));
 
-      this.previewPublisher.pendingFrameWaiters.push({
-        resolve: (framePayload) => {
-          clearTimeout(stallTimer);
-          resolve(
-            createPreviewFramePairFromPayload(framePayload, {
+      const waiter = {
+        resolve: (framePayload, frameId) => {
+          try {
+            const previewFramePair = createPreviewFramePairFromPayload(framePayload, {
               sharedMemoryTransport: this.previewPublisher.sharedMemoryTransport,
-            }),
-          );
+            });
+            if (typeof frameId === "number" && Number.isFinite(frameId)) {
+              this.previewPublisher.lastConsumedFrameId = frameId;
+            }
+            clearTimeout(stallTimer);
+            this.previewBridgeProbe?.recordConsumedFrame({
+              frameId:
+                typeof framePayload?.frame_id === "number" &&
+                Number.isFinite(framePayload.frame_id)
+                  ? Math.max(0, Math.round(framePayload.frame_id))
+                  : undefined,
+              consumedAtMs: this.nowFn(),
+              source: "waiter",
+            });
+            resolve(previewFramePair);
+          } catch (error) {
+            if (
+              this.handleRecoverablePreviewFrameReadError(error) &&
+              this.isRunning &&
+              !this.recordingState.active
+            ) {
+              this.previewPublisher.pendingFrameWaiters.push(waiter);
+              return;
+            }
+            clearTimeout(stallTimer);
+            reject(error);
+          }
         },
         reject: (error) => {
           clearTimeout(stallTimer);
           reject(error);
         },
-      });
+      };
+      this.previewPublisher.pendingFrameWaiters.push(waiter);
     });
   }
 
@@ -1268,10 +1473,12 @@ export class JetsonRuntimeCaptureBackend {
     try {
       events = this.previewPublisher.streamParser.pushChunk(chunk);
     } catch (error) {
+      const diagnostics = buildPreviewPublisherStartupDiagnostics(this);
       const message =
         error instanceof Error
-          ? `Jetson preview publisher stream parse failed. ${error.message}`
-          : `Jetson preview publisher stream parse failed. ${String(error)}`;
+          ? `Jetson preview publisher stream parse failed. ${error.message} ${diagnostics}`
+          : `Jetson preview publisher stream parse failed. ${String(error)} ${diagnostics}`;
+      console.error(`[sender-preview-startup] stdout parse failure: ${diagnostics}`);
       this.lastError = message;
       this.captureHealthState = "terminal_failure";
       this.lastTerminalFailureTime = this.nowFn();
@@ -1296,6 +1503,7 @@ export class JetsonRuntimeCaptureBackend {
 
   handlePreviewPublisherEvent(payload) {
     const event = ensureObjectPayload(payload, "preview publisher event");
+    this.recordPreviewPublisherParsedEvent(event);
     if (!this.previewPublisher.startupReady) {
       this.previewPublisher.startupReady = true;
       this.previewPublisher.resolveStartup?.(event);
@@ -1329,14 +1537,54 @@ export class JetsonRuntimeCaptureBackend {
     }
 
     if (event.event_type === "preview_frame") {
+      const senderReceivedAtMs = this.nowFn();
+      const eventWithSenderTiming = {
+        ...event,
+        sender_received_at_ms: senderReceivedAtMs,
+      };
       const frameId =
-        typeof event.frame_id === "number" && Number.isFinite(event.frame_id)
-          ? Math.max(0, Math.round(event.frame_id))
+        typeof eventWithSenderTiming.frame_id === "number" &&
+        Number.isFinite(eventWithSenderTiming.frame_id)
+          ? Math.max(0, Math.round(eventWithSenderTiming.frame_id))
           : this.previewPublisher.latestFrameId + 1;
-      this.previewPublisher.latestFramePayload = event;
+      const previousAvailableFrameId = this.previewPublisher.lastAvailableFrameId;
+      const frameIdDeltaFromPrevious =
+        typeof previousAvailableFrameId === "number" &&
+        Number.isFinite(previousAvailableFrameId)
+          ? frameId - previousAvailableFrameId
+          : undefined;
+      const frameIdGapFromPrevious =
+        typeof frameIdDeltaFromPrevious === "number" &&
+        Number.isFinite(frameIdDeltaFromPrevious)
+          ? Math.max(0, frameIdDeltaFromPrevious - 1)
+          : undefined;
+      const availabilityIntervalMs =
+        typeof this.previewPublisher.lastAvailableAtMs === "number" &&
+        Number.isFinite(this.previewPublisher.lastAvailableAtMs)
+          ? senderReceivedAtMs - this.previewPublisher.lastAvailableAtMs
+          : undefined;
+      const availabilityFpsObserved = updateObservedFpsEstimate({
+        previousEstimate: this.previewPublisher.availabilityFpsObserved,
+        intervalMs: availabilityIntervalMs,
+      });
+      const hasPendingWaiters = this.previewPublisher.pendingFrameWaiters.length > 0;
+      const overwroteUnconsumedLatest =
+        !hasPendingWaiters &&
+        this.previewPublisher.latestFrameId > this.previewPublisher.lastConsumedFrameId;
+      this.previewPublisher.lastAvailableFrameId = frameId;
+      this.previewPublisher.lastAvailableAtMs = senderReceivedAtMs;
+      this.previewPublisher.availabilityFpsObserved = availabilityFpsObserved;
+      this.previewPublisher.latestFramePayload = {
+        ...eventWithSenderTiming,
+        frame_id_delta_from_previous: frameIdDeltaFromPrevious,
+        frame_id_gap_from_previous: frameIdGapFromPrevious,
+        availability_fps_observed: availabilityFpsObserved,
+      };
       this.previewPublisher.latestFrameId = frameId;
       this.previewPublisher.state = "live";
-      this.previewPublisher.statusText = buildBridgePreviewFrameText(event);
+      this.previewPublisher.statusText = buildBridgePreviewFrameText(
+        this.previewPublisher.latestFramePayload,
+      );
       this.updateStatus({
         state: "running",
         detailText: buildBridgePreviewLifecycleText(
@@ -1346,8 +1594,100 @@ export class JetsonRuntimeCaptureBackend {
         lastError: undefined,
         captureHealthState: "healthy",
       });
-      this.resolvePendingPreviewFrameWaiters(event, frameId);
+      this.previewBridgeProbe?.recordAvailableFrame({
+        frameId,
+        availableAtMs: senderReceivedAtMs,
+        hasPendingWaiters,
+        overwroteUnconsumedLatest,
+      });
+      this.resolvePendingPreviewFrameWaiters(
+        this.previewPublisher.latestFramePayload,
+        frameId,
+      );
     }
+  }
+
+  recordPreviewPublisherStdoutChunk(chunk) {
+    const normalizedChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (normalizedChunk.byteLength === 0) {
+      return;
+    }
+
+    this.previewPublisher.startupStdoutBytesReceived =
+      (this.previewPublisher.startupStdoutBytesReceived ?? 0) + normalizedChunk.byteLength;
+    if (this.previewPublisher.startupFirstStdoutAtMs !== undefined) {
+      return;
+    }
+
+    const elapsedMs = resolvePreviewPublisherStartupElapsedMs(this);
+    const headerText = describePreviewPublisherStartupHeader(normalizedChunk);
+    this.previewPublisher.startupFirstStdoutAtMs = elapsedMs;
+    this.previewPublisher.startupFirstStdoutByteLength = normalizedChunk.byteLength;
+    this.previewPublisher.startupFirstStdoutHeaderText = headerText;
+    console.log(
+      `[sender-preview-startup] first stdout chunk after ${formatPreviewPublisherStartupElapsedMs(
+        elapsedMs,
+      )}: reason=${this.previewPublisher.startupReason ?? "-"} pid=${
+        this.previewPublisher.child?.pid ?? "?"
+      } bytes=${normalizedChunk.byteLength} ${headerText}`,
+    );
+  }
+
+  recordPreviewPublisherStderrChunk(chunk) {
+    const normalizedChunk = typeof chunk === "string" ? chunk : String(chunk ?? "");
+    if (normalizedChunk.length === 0) {
+      return;
+    }
+
+    this.previewPublisher.startupStderrBytesReceived =
+      (this.previewPublisher.startupStderrBytesReceived ?? 0) +
+      Buffer.byteLength(normalizedChunk, "utf8");
+    if (this.previewPublisher.startupFirstStderrAtMs !== undefined) {
+      return;
+    }
+
+    const elapsedMs = resolvePreviewPublisherStartupElapsedMs(this);
+    this.previewPublisher.startupFirstStderrAtMs = elapsedMs;
+    console.log(
+      `[sender-preview-startup] first stderr chunk after ${formatPreviewPublisherStartupElapsedMs(
+        elapsedMs,
+      )}: reason=${this.previewPublisher.startupReason ?? "-"} pid=${
+        this.previewPublisher.child?.pid ?? "?"
+      } preview="${truncatePreviewPublisherStartupText(normalizedChunk)}"`,
+    );
+  }
+
+  recordPreviewPublisherParsedEvent(event) {
+    if (this.previewPublisher.startupFirstParsedEventAtMs !== undefined) {
+      return;
+    }
+
+    const elapsedMs = resolvePreviewPublisherStartupElapsedMs(this);
+    const eventType =
+      typeof event.event_type === "string" && event.event_type.length > 0
+        ? event.event_type
+        : "unknown";
+    const previewState =
+      typeof event.preview_state === "string" && event.preview_state.length > 0
+        ? event.preview_state
+        : undefined;
+    const statusText =
+      typeof event.status_text === "string" && event.status_text.length > 0
+        ? event.status_text
+        : undefined;
+    this.previewPublisher.startupFirstParsedEventAtMs = elapsedMs;
+    this.previewPublisher.startupFirstParsedEventType = eventType;
+    this.previewPublisher.startupFirstParsedPreviewState = previewState;
+    this.previewPublisher.startupFirstParsedStatusText = statusText;
+    console.log(
+      `[sender-preview-startup] startup ready after ${formatPreviewPublisherStartupElapsedMs(
+        elapsedMs,
+      )}: reason=${this.previewPublisher.startupReason ?? "-"} pid=${
+        this.previewPublisher.child?.pid ?? "?"
+      } event_type=${eventType} preview_state=${previewState ?? "-"} status="${
+        statusText ?? "-"
+      }"`,
+    );
   }
 
   async handlePreviewPublisherUnexpectedExit(error) {
@@ -1428,15 +1768,12 @@ export class JetsonRuntimeCaptureBackend {
 
   resolvePendingPreviewFrameWaiters(framePayload, frameId) {
     const waiters = this.previewPublisher.pendingFrameWaiters.splice(0);
-    if (
-      waiters.length > 0 &&
-      typeof frameId === "number" &&
-      Number.isFinite(frameId)
-    ) {
-      this.previewPublisher.lastConsumedFrameId = frameId;
-    }
     for (const waiter of waiters) {
-      waiter.resolve(framePayload);
+      try {
+        waiter.resolve(framePayload, frameId);
+      } catch (error) {
+        waiter.reject(error);
+      }
     }
   }
 
@@ -1629,6 +1966,96 @@ function createPreviewFramePairFromPayload(previewPayload, options = {}) {
     Number.isFinite(previewPayload.timestamp_ms)
       ? previewPayload.timestamp_ms
       : Date.now();
+  const publishedAtMs =
+    typeof previewPayload.published_at_ms === "number" &&
+    Number.isFinite(previewPayload.published_at_ms)
+      ? previewPayload.published_at_ms
+      : undefined;
+  const frameEmitCompleteAtMs =
+    typeof previewPayload.frame_emit_completed_at_ms === "number" &&
+    Number.isFinite(previewPayload.frame_emit_completed_at_ms)
+      ? previewPayload.frame_emit_completed_at_ms
+      : publishedAtMs;
+  const senderReceivedAtMs =
+    typeof previewPayload.sender_received_at_ms === "number" &&
+    Number.isFinite(previewPayload.sender_received_at_ms)
+      ? previewPayload.sender_received_at_ms
+      : undefined;
+  const timingDebugEnabled = previewPayload.timing_debug_enabled === true;
+  const previewReceivedMs =
+    typeof previewPayload.preview_received_ms === "number" &&
+    Number.isFinite(previewPayload.preview_received_ms)
+      ? previewPayload.preview_received_ms
+      : timestampMs;
+  const capturePtsMs =
+    typeof previewPayload.capture_pts_ms === "number" &&
+    Number.isFinite(previewPayload.capture_pts_ms)
+      ? previewPayload.capture_pts_ms
+      : undefined;
+  const capturePtsSource =
+    typeof previewPayload.capture_pts_source === "string" &&
+    previewPayload.capture_pts_source.length > 0
+      ? previewPayload.capture_pts_source
+      : undefined;
+  const capturePtsAvailable =
+    typeof previewPayload.capture_pts_available === "boolean"
+      ? previewPayload.capture_pts_available
+      : capturePtsMs !== undefined
+        ? true
+        : undefined;
+  const hasTimingDebugPayload =
+    timingDebugEnabled ||
+    typeof previewPayload.preview_received_ms === "number" ||
+    capturePtsMs !== undefined ||
+    capturePtsSource !== undefined ||
+    typeof capturePtsAvailable === "boolean";
+  const timingDebugExtras = hasTimingDebugPayload
+    ? {
+        timingDebugEnabled,
+        previewTimingDebugEnabled: timingDebugEnabled,
+        previewReceivedMs,
+        publishedAtMs,
+        senderReceivedAtMs,
+        ...(capturePtsMs !== undefined
+          ? {
+              capturePtsMs,
+              previewCapturePtsMs: capturePtsMs,
+            }
+          : {}),
+        ...(capturePtsSource !== undefined
+          ? {
+              capturePtsSource,
+              previewCapturePtsSource: capturePtsSource,
+            }
+          : {}),
+        ...(typeof capturePtsAvailable === "boolean"
+          ? {
+              capturePtsAvailable,
+              previewCapturePtsAvailable: capturePtsAvailable,
+            }
+          : {}),
+      }
+    : {};
+  const previewFrameId =
+    typeof previewPayload.frame_id === "number" &&
+    Number.isFinite(previewPayload.frame_id)
+      ? previewPayload.frame_id
+      : undefined;
+  const previewFrameIdDelta =
+    typeof previewPayload.frame_id_delta_from_previous === "number" &&
+    Number.isFinite(previewPayload.frame_id_delta_from_previous)
+      ? previewPayload.frame_id_delta_from_previous
+      : undefined;
+  const previewFrameGapFromPrevious =
+    typeof previewPayload.frame_id_gap_from_previous === "number" &&
+    Number.isFinite(previewPayload.frame_id_gap_from_previous)
+      ? previewPayload.frame_id_gap_from_previous
+      : undefined;
+  const previewAvailabilityFpsObserved =
+    typeof previewPayload.availability_fps_observed === "number" &&
+    Number.isFinite(previewPayload.availability_fps_observed)
+      ? previewPayload.availability_fps_observed
+      : undefined;
   const profileName =
     typeof previewPayload.profile_name === "string" &&
     previewPayload.profile_name.length > 0
@@ -1643,6 +2070,16 @@ function createPreviewFramePairFromPayload(previewPayload, options = {}) {
   const leftHeight = resolvePreviewEyeDimension(leftPayload.image_height);
   const rightWidth = resolvePreviewEyeDimension(rightPayload.image_width);
   const rightHeight = resolvePreviewEyeDimension(rightPayload.image_height);
+  const leftReceivedAtMs =
+    typeof leftPayload.received_at_ms === "number" &&
+    Number.isFinite(leftPayload.received_at_ms)
+      ? leftPayload.received_at_ms
+      : undefined;
+  const rightReceivedAtMs =
+    typeof rightPayload.received_at_ms === "number" &&
+    Number.isFinite(rightPayload.received_at_ms)
+      ? rightPayload.received_at_ms
+      : undefined;
   const { leftBuffer, rightBuffer } = resolvePreviewFrameBuffers(
     previewPayload,
     transportMode,
@@ -1715,9 +2152,20 @@ function createPreviewFramePairFromPayload(previewPayload, options = {}) {
       previewBridgeMode: "jetson_runtime_preview_bridge",
       previewTransport: transportMode,
       previewMode: previewPayload.mode,
+      previewFrameId,
+      previewFrameIdDelta,
+      previewFrameGapFromPrevious,
+      previewPairTimestampMs: timestampMs,
+      previewPublisherPublishedAtMs: publishedAtMs,
+      previewFrameEmitCompleteAtMs: frameEmitCompleteAtMs,
+      previewSenderReceivedAtMs: senderReceivedAtMs,
+      previewLeftReceivedAtMs: leftReceivedAtMs,
+      previewRightReceivedAtMs: rightReceivedAtMs,
       previewProfileName: profileName,
       previewCaptureDurationMs: previewPayload.capture_duration_ms,
       previewPublishFps: previewPayload.publish_fps,
+      previewAvailabilityFpsObserved,
+      ...timingDebugExtras,
     },
   };
 }
@@ -1949,6 +2397,106 @@ function sanitizeText(value) {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 }
 
+function truncatePreviewPublisherStartupText(value) {
+  const sanitized = sanitizeText(value);
+  if (sanitized.length <= PREVIEW_PUBLISHER_STARTUP_STDERR_PREVIEW_CHARS) {
+    return sanitized;
+  }
+  return `${sanitized.slice(0, PREVIEW_PUBLISHER_STARTUP_STDERR_PREVIEW_CHARS - 3)}...`;
+}
+
+function formatPreviewPublisherStartupElapsedMs(value) {
+  return typeof value === "number" && Number.isFinite(value)
+    ? `${Math.max(0, Math.round(value))}ms`
+    : "-";
+}
+
+function resolvePreviewPublisherStartupElapsedMs(bridge) {
+  const startedAtMs = bridge.previewPublisher.startupStartedAtMs;
+  if (
+    typeof startedAtMs !== "number" ||
+    !Number.isFinite(startedAtMs) ||
+    startedAtMs <= 0
+  ) {
+    return undefined;
+  }
+
+  return Math.max(0, bridge.nowFn() - startedAtMs);
+}
+
+function describePreviewPublisherStartupHeader(chunk) {
+  const normalizedChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  const headerPreviewHex = normalizedChunk
+    .subarray(0, Math.min(normalizedChunk.byteLength, PREVIEW_PUBLISHER_STREAM_HEADER_PREVIEW_BYTES))
+    .toString("hex");
+  if (normalizedChunk.byteLength < PREVIEW_PUBLISHER_STREAM_HEADER_SIZE_BYTES) {
+    return `header=partial bytes=${normalizedChunk.byteLength} hex=${headerPreviewHex || "-"}`;
+  }
+
+  const magic = normalizedChunk.subarray(0, 4).toString("ascii");
+  const version = normalizedChunk[4];
+  const messageType = normalizedChunk[5];
+  const payloadLength = normalizedChunk.readUInt32BE(6);
+  return [
+    `header_magic=${sanitizeText(magic) || "-"}`,
+    `header_version=${version}`,
+    `header_type=${describePreviewPublisherStreamMessageType(messageType)}`,
+    `header_payload_bytes=${payloadLength}`,
+    `header_hex=${headerPreviewHex || "-"}`,
+  ].join(" ");
+}
+
+function describePreviewPublisherStreamMessageType(messageType) {
+  switch (messageType) {
+    case 1:
+      return "preview_status(1)";
+    case 2:
+      return "preview_frame(2)";
+    case 3:
+      return "preview_frame_shared_memory(3)";
+    default:
+      return `unknown(${messageType})`;
+  }
+}
+
+function buildPreviewPublisherStartupDiagnostics(bridge) {
+  const parserBufferBytes =
+    bridge.previewPublisher?.streamParser?.buffer instanceof Buffer
+      ? bridge.previewPublisher.streamParser.buffer.byteLength
+      : undefined;
+  return [
+    `reason=${bridge.previewPublisher.startupReason ?? "-"}`,
+    `pid=${bridge.previewPublisher.child?.pid ?? "?"}`,
+    `alive=${bridge.previewPublisher.child ? "yes" : "no"}`,
+    `first_stdout_after=${formatPreviewPublisherStartupElapsedMs(
+      bridge.previewPublisher.startupFirstStdoutAtMs,
+    )}`,
+    `first_stdout_bytes=${
+      typeof bridge.previewPublisher.startupFirstStdoutByteLength === "number"
+        ? bridge.previewPublisher.startupFirstStdoutByteLength
+        : "-"
+    }`,
+    bridge.previewPublisher.startupFirstStdoutHeaderText ?? "header=none",
+    `stdout_bytes_total=${bridge.previewPublisher.startupStdoutBytesReceived ?? 0}`,
+    `parser_buffer_bytes=${
+      typeof parserBufferBytes === "number" ? parserBufferBytes : "-"
+    }`,
+    `first_event_after=${formatPreviewPublisherStartupElapsedMs(
+      bridge.previewPublisher.startupFirstParsedEventAtMs,
+    )}`,
+    `first_event_type=${bridge.previewPublisher.startupFirstParsedEventType ?? "-"}`,
+    `first_event_state=${bridge.previewPublisher.startupFirstParsedPreviewState ?? "-"}`,
+    `first_event_status="${bridge.previewPublisher.startupFirstParsedStatusText ?? "-"}"`,
+    `first_stderr_after=${formatPreviewPublisherStartupElapsedMs(
+      bridge.previewPublisher.startupFirstStderrAtMs,
+    )}`,
+    `stderr_bytes_total=${bridge.previewPublisher.startupStderrBytesReceived ?? 0}`,
+    `stderr_preview="${truncatePreviewPublisherStartupText(
+      bridge.previewPublisher.stderrBuffer,
+    ) || "-"}"`,
+  ].join(" ");
+}
+
 function createInitialPreviewPublisherState() {
   return {
     child: undefined,
@@ -1962,11 +2510,27 @@ function createInitialPreviewPublisherState() {
     latestFramePayload: undefined,
     latestFrameId: 0,
     lastConsumedFrameId: 0,
+    lastAvailableFrameId: undefined,
+    lastAvailableAtMs: undefined,
+    availabilityFpsObserved: undefined,
     pendingFrameWaiters: [],
     startupReady: false,
     resolveStartup: undefined,
     rejectStartup: undefined,
     startupPromise: undefined,
+    startupReason: undefined,
+    startupStartedAtMs: undefined,
+    startupTimeoutMs: undefined,
+    startupStdoutBytesReceived: 0,
+    startupFirstStdoutAtMs: undefined,
+    startupFirstStdoutByteLength: undefined,
+    startupFirstStdoutHeaderText: undefined,
+    startupFirstParsedEventAtMs: undefined,
+    startupFirstParsedEventType: undefined,
+    startupFirstParsedPreviewState: undefined,
+    startupFirstParsedStatusText: undefined,
+    startupFirstStderrAtMs: undefined,
+    startupStderrBytesReceived: 0,
   };
 }
 
@@ -1989,6 +2553,213 @@ function resolvePreviewPublisherFps(bridge) {
   }
 
   return 1;
+}
+
+class PreviewBridgeProbe {
+  constructor(options) {
+    this.targetFrames = options.targetFrames;
+    this.summaryPath = options.summaryPath;
+    this.availableTimestampsMs = [];
+    this.consumedTimestampsMs = [];
+    this.availableWithPendingWaiterCount = 0;
+    this.availableWithoutPendingWaiterCount = 0;
+    this.overwroteUnconsumedLatestCount = 0;
+    this.waiterConsumedCount = 0;
+    this.latestConsumedCount = 0;
+    this.skippedConsumedFrameCount = 0;
+    this.lastConsumedFrameId = undefined;
+    this.summaryWritten = false;
+  }
+
+  recordAvailableFrame(options) {
+    if (typeof options.availableAtMs === "number" && Number.isFinite(options.availableAtMs)) {
+      this.availableTimestampsMs.push(options.availableAtMs);
+    }
+    if (options.hasPendingWaiters) {
+      this.availableWithPendingWaiterCount += 1;
+    } else {
+      this.availableWithoutPendingWaiterCount += 1;
+    }
+    if (options.overwroteUnconsumedLatest) {
+      this.overwroteUnconsumedLatestCount += 1;
+    }
+  }
+
+  recordConsumedFrame(options) {
+    if (typeof options.consumedAtMs === "number" && Number.isFinite(options.consumedAtMs)) {
+      this.consumedTimestampsMs.push(options.consumedAtMs);
+    }
+    if (options.source === "waiter") {
+      this.waiterConsumedCount += 1;
+    } else {
+      this.latestConsumedCount += 1;
+    }
+    if (
+      typeof options.frameId === "number" &&
+      Number.isFinite(options.frameId) &&
+      typeof this.lastConsumedFrameId === "number"
+    ) {
+      this.skippedConsumedFrameCount += Math.max(
+        0,
+        Math.round(options.frameId) - this.lastConsumedFrameId - 1,
+      );
+    }
+    if (typeof options.frameId === "number" && Number.isFinite(options.frameId)) {
+      this.lastConsumedFrameId = Math.max(0, Math.round(options.frameId));
+    }
+    if (
+      !this.summaryWritten &&
+      this.consumedTimestampsMs.length >= this.targetFrames
+    ) {
+      this.writeSummary();
+    }
+  }
+
+  flushSummary() {
+    if (this.summaryWritten) {
+      return;
+    }
+    this.writeSummary();
+  }
+
+  writeSummary() {
+    this.summaryWritten = true;
+    const payload = {
+      targetFrames: this.targetFrames,
+      previewFrameAvailable: summarizeEventCadence(this.availableTimestampsMs),
+      previewFrameConsumed: summarizeEventCadence(this.consumedTimestampsMs),
+      availableWithPendingWaiterCount: this.availableWithPendingWaiterCount,
+      availableWithoutPendingWaiterCount: this.availableWithoutPendingWaiterCount,
+      overwroteUnconsumedLatestCount: this.overwroteUnconsumedLatestCount,
+      waiterConsumedCount: this.waiterConsumedCount,
+      latestConsumedCount: this.latestConsumedCount,
+      skippedConsumedFrameCount: this.skippedConsumedFrameCount,
+    };
+    fs.mkdirSync(path.dirname(this.summaryPath), { recursive: true });
+    fs.writeFileSync(this.summaryPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  }
+}
+
+function resolvePreviewBridgeProbe() {
+  if (!envVarEnabled(PREVIEW_BRIDGE_PROBE_ENABLED_ENV_VAR)) {
+    return undefined;
+  }
+
+  const targetFrames = resolvePositiveIntegerEnv(
+    PREVIEW_BRIDGE_PROBE_TARGET_FRAMES_ENV_VAR,
+    DEFAULT_PREVIEW_BRIDGE_PROBE_TARGET_FRAMES,
+  );
+  const summaryPath = process.env[PREVIEW_BRIDGE_PROBE_SUMMARY_PATH_ENV_VAR];
+  if (typeof summaryPath !== "string" || summaryPath.trim().length === 0) {
+    throw new Error(
+      `${PREVIEW_BRIDGE_PROBE_SUMMARY_PATH_ENV_VAR} must be set when ${PREVIEW_BRIDGE_PROBE_ENABLED_ENV_VAR} is enabled.`,
+    );
+  }
+
+  return new PreviewBridgeProbe({
+    targetFrames,
+    summaryPath: path.resolve(summaryPath.trim()),
+  });
+}
+
+function envVarEnabled(name) {
+  const value = process.env[name];
+  if (typeof value !== "string") {
+    return false;
+  }
+
+  const normalized = value.trim().toLowerCase();
+  return !["", "0", "false", "no", "off"].includes(normalized);
+}
+
+function resolvePositiveIntegerEnv(name, defaultValue) {
+  const rawValue = process.env[name];
+  if (typeof rawValue !== "string" || rawValue.trim().length === 0) {
+    return defaultValue;
+  }
+
+  const resolvedValue = Number.parseInt(rawValue.trim(), 10);
+  if (!Number.isFinite(resolvedValue) || resolvedValue <= 0) {
+    throw new Error(`${name} must be a positive integer.`);
+  }
+  return resolvedValue;
+}
+
+function summarizeEventCadence(timestampsMs) {
+  const orderedTimestamps = timestampsMs.filter(
+    (value) => typeof value === "number" && Number.isFinite(value),
+  );
+  const intervalsMs = [];
+  for (let index = 1; index < orderedTimestamps.length; index += 1) {
+    const intervalMs = orderedTimestamps[index] - orderedTimestamps[index - 1];
+    if (intervalMs > 0) {
+      intervalsMs.push(intervalMs);
+    }
+  }
+
+  return {
+    eventCount: orderedTimestamps.length,
+    achievedFpsAvg:
+      intervalsMs.length > 0
+        ? roundNumber(1000 / (intervalsMs.reduce((sum, value) => sum + value, 0) / intervalsMs.length))
+        : undefined,
+    intervalMs: summarizeNumberSeries(intervalsMs),
+    stallCountOver50ms: intervalsMs.filter((value) => value > 50).length,
+    stallCountOver75ms: intervalsMs.filter((value) => value > 75).length,
+  };
+}
+
+function summarizeNumberSeries(values) {
+  const numbers = values
+    .filter((value) => typeof value === "number" && Number.isFinite(value))
+    .sort((a, b) => a - b);
+  if (numbers.length === 0) {
+    return undefined;
+  }
+
+  const percentile = (fraction) => {
+    const index = Math.min(
+      numbers.length - 1,
+      Math.max(0, Math.ceil(numbers.length * fraction) - 1),
+    );
+    return numbers[index];
+  };
+  const average = numbers.reduce((sum, value) => sum + value, 0) / numbers.length;
+  return {
+    count: numbers.length,
+    min: roundNumber(numbers[0]),
+    p50: roundNumber(percentile(0.5)),
+    p95: roundNumber(percentile(0.95)),
+    p99: roundNumber(percentile(0.99)),
+    max: roundNumber(numbers[numbers.length - 1]),
+    avg: roundNumber(average),
+  };
+}
+
+function roundNumber(value) {
+  return Math.round(value * 100) / 100;
+}
+
+function updateObservedFpsEstimate(options) {
+  const { previousEstimate, intervalMs } = options;
+  if (
+    typeof intervalMs !== "number" ||
+    !Number.isFinite(intervalMs) ||
+    intervalMs <= 0
+  ) {
+    return previousEstimate;
+  }
+
+  const instantFps = 1000 / intervalMs;
+  if (
+    typeof previousEstimate !== "number" ||
+    !Number.isFinite(previousEstimate) ||
+    previousEstimate <= 0
+  ) {
+    return roundNumber(instantFps);
+  }
+
+  return roundNumber((previousEstimate * 0.8) + (instantFps * 0.2));
 }
 
 function resolvePreviewWaitTimeoutMs(bridge) {

@@ -111,6 +111,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="Run Jetson preflight checks before starting non-preflight modes.",
     )
     parser.add_argument(
+        "--skip-startup-preflight",
+        action="store_true",
+        help="Skip config-driven startup preflight for child runtime launches.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help=(
@@ -252,7 +257,10 @@ def main() -> int:
     should_run_preflight = (
         args.mode == "preflight"
         or args.run_preflight
-        or config.runtime.run_preflight_on_start
+        or (
+            config.runtime.run_preflight_on_start
+            and not args.skip_startup_preflight
+        )
     )
     if should_run_preflight:
         preflight_report = run_preflight(
@@ -459,7 +467,11 @@ def main() -> int:
             config.output.mode,
             plan.output_mode,
         )
-    if config.runtime.run_preflight_on_start and not args.run_preflight:
+    if (
+        config.runtime.run_preflight_on_start
+        and not args.run_preflight
+        and not args.skip_startup_preflight
+    ):
         logger.info("Config requested startup preflight before runtime launch.")
 
     if args.dry_run:

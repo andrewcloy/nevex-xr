@@ -7,19 +7,27 @@ import { EventEmitter } from "node:events";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import {
   encodePreviewFrameMessage,
   encodePreviewSharedMemoryFrameMessage,
   encodePreviewStatusMessage,
 } from "./jetson_preview_publisher_stream_protocol.mjs";
-import { JetsonRuntimeCaptureBackend } from "./jetson_runtime_capture_backend.mjs";
+import { PreviewSharedMemoryStaleFrameError } from "./jetson_preview_shared_memory_transport.mjs";
+import {
+  JetsonRuntimeCaptureBackend,
+  resetJetsonRuntimeStartupPreflightCacheForTests,
+} from "./jetson_runtime_capture_backend.mjs";
 
 const CAPTURE_BACKENDS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const XR_APP_ROOT = path.resolve(CAPTURE_BACKENDS_DIR, "..", "..", "..");
 const UNIFIED_PROJECT_ROOT = path.resolve(XR_APP_ROOT, "..");
 
 describe("JetsonRuntimeCaptureBackend", () => {
+  beforeEach(() => {
+    resetJetsonRuntimeStartupPreflightCacheForTests();
+  });
+
   it("prefers the canonical top-level Jetson runtime sibling by default", () => {
     const backend = new JetsonRuntimeCaptureBackend({});
 
@@ -58,12 +66,17 @@ describe("JetsonRuntimeCaptureBackend", () => {
     const startupStatus = backend.getStatus();
     expect(backend.shouldAutoSendFrames()).toBe(false);
     expect(startupStatus.runtimeProfileName).toBe("quality_1080p30");
-    expect(startupStatus.preflightOverallStatus).toBe("pass");
+    expect(startupStatus.preflightOverallStatus).toBeUndefined();
     expect(startupStatus.captureHealthState).toBe("healthy");
     expect(startupStatus.availableProfileNames).toEqual([
       "quality_1080p30",
       "low_latency_720p60",
     ]);
+    expect(
+      calls.some((args) => {
+        return args.includes("--mode") && args.includes("preflight");
+      }),
+    ).toBe(false);
     expect(
       calls.some((args) => {
         return (
@@ -155,6 +168,243 @@ describe("JetsonRuntimeCaptureBackend", () => {
   });
 
   it("pulls Jetson-authored preview frames from the persistent preview publisher", async () => {
+    const senderReceivedAtMs = 1710201600042;
+    const calls = [];
+    const backend = new JetsonRuntimeCaptureBackend(
+      {
+        jetsonRuntimeAppPath: "/repo/jetson_runtime/app.py",
+        jetsonRuntimeConfigPath: "/repo/jetson_runtime/config/camera_config.json",
+        jetsonRuntimePythonBin: "python3",
+        jetsonPreviewEnabled: true,
+        fps: 2,
+      },
+      {
+        execFileImpl: createExecFileStub(calls),
+        spawnImpl: createSpawnStub({
+          previewPublisherEvents: [
+            createPreviewPublisherStatusEvent("starting"),
+            createPreviewPublisherFramePayload(),
+          ],
+        }),
+        nowFn: () => senderReceivedAtMs,
+      },
+    );
+
+    await backend.start();
+    const capturedPair = await backend.captureStereoPair();
+    const status = backend.getStatus();
+
+    expect(backend.shouldAutoSendFrames()).toBe(true);
+    expect(capturedPair.left.byteSize).toBeGreaterThan(0);
+    expect(capturedPair.right.byteSize).toBeGreaterThan(0);
+    expect(capturedPair.tags).toContain("runtime_preview");
+    expect(capturedPair.extras.previewFrameId).toBe(1);
+    expect(capturedPair.extras.previewPairTimestampMs).toBe(1710201600000);
+    expect(capturedPair.extras.previewPublisherPublishedAtMs).toBe(1710201600016);
+    expect(capturedPair.extras.previewFrameEmitCompleteAtMs).toBe(1710201600016);
+    expect(capturedPair.extras.previewSenderReceivedAtMs).toBe(senderReceivedAtMs);
+    expect(capturedPair.extras.timingDebugEnabled).toBe(true);
+    expect(capturedPair.extras.previewTimingDebugEnabled).toBe(true);
+    expect(capturedPair.extras.previewReceivedMs).toBe(1710201600000);
+    expect(capturedPair.extras.publishedAtMs).toBe(1710201600016);
+    expect(capturedPair.extras.senderReceivedAtMs).toBe(senderReceivedAtMs);
+    expect(capturedPair.extras.capturePtsAvailable).toBe(false);
+    expect(capturedPair.extras.previewCapturePtsAvailable).toBe(false);
+    expect(capturedPair.extras.capturePtsSource).toBe(
+      "unavailable_current_gst_launch_fdsink_preview_path",
+    );
+    expect(capturedPair.extras.previewCapturePtsSource).toBe(
+      "unavailable_current_gst_launch_fdsink_preview_path",
+    );
+    expect(capturedPair.extras.previewLeftReceivedAtMs).toBe(1710201600000);
+    expect(capturedPair.extras.previewRightReceivedAtMs).toBe(1710201600000);
+    expect(capturedPair.extras.previewPublishFps).toBe(2);
+    expect(status.bridgeMode).toBe("jetson_runtime_preview_bridge");
+    expect(status.frameSourceMode).toBe("camera");
+    expect(status.detailText).toContain("Jetson preview live.");
+    expect(status.capturesSucceeded).toBe(1);
+    expect(
+      calls.some((args) => {
+        return args.includes("--mode") && args.includes("preflight");
+      }),
+    ).toBe(false);
+
+    await backend.stop();
+  });
+
+  it("passes skip-startup-preflight when launching the preview publisher child", async () => {
+    const calls = [];
+    let previewPublisherArgs;
+    const defaultSpawnImpl = createSpawnStub();
+    const backend = new JetsonRuntimeCaptureBackend(
+      {
+        jetsonRuntimeAppPath: "/repo/jetson_runtime/app.py",
+        jetsonRuntimeConfigPath: "/repo/jetson_runtime/config/camera_config.json",
+        jetsonRuntimePythonBin: "python3",
+        jetsonPreviewEnabled: true,
+        fps: 2,
+      },
+      {
+        execFileImpl: createExecFileStub(calls),
+        spawnImpl: (command, args) => {
+          if (args.includes("stereo-preview-publisher")) {
+            previewPublisherArgs = args.slice();
+          }
+          return defaultSpawnImpl(command, args);
+        },
+      },
+    );
+
+    await backend.start();
+
+    expect(previewPublisherArgs).toContain("--skip-startup-preflight");
+
+    await backend.stop();
+  });
+
+  it("captures first-event startup diagnostics when readiness times out after partial stdout", async () => {
+    const spawnImpl = (_command, args) => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.exitCode = null;
+      child.signalCode = null;
+      child.pid = 4242;
+      const joined = args.join(" ");
+
+      if (joined.includes("stereo-preview-publisher")) {
+        process.nextTick(() => {
+          const partialStatusMessage = encodePreviewStatusMessage(
+            createPreviewPublisherStatusEvent("starting"),
+          ).subarray(0, 8);
+          child.stdout.write(partialStatusMessage);
+          child.stderr.write("preview startup stderr clue");
+        });
+      }
+
+      child.kill = (signal) => {
+        child.signalCode = signal;
+        process.nextTick(() => {
+          child.stdout.end();
+          child.stderr.end();
+          child.exitCode = 0;
+          child.emit("close", 0, signal);
+        });
+        return true;
+      };
+      return child;
+    };
+    const backend = new JetsonRuntimeCaptureBackend(
+      {
+        jetsonRuntimeAppPath: "/repo/jetson_runtime/app.py",
+        jetsonRuntimeConfigPath: "/repo/jetson_runtime/config/camera_config.json",
+        jetsonRuntimePythonBin: "python3",
+        jetsonPreviewEnabled: true,
+        fps: 60,
+      },
+      {
+        execFileImpl: createExecFileStub([]),
+        spawnImpl,
+      },
+    );
+
+    await expect(backend.start()).rejects.toThrow(
+      /Jetson preview publisher did not report startup readiness within 3000ms\./,
+    );
+    expect(backend.getStatus().detailText).toContain("pid=4242");
+    expect(backend.getStatus().detailText).toContain("header=partial");
+    expect(backend.getStatus().detailText).toContain("first_event_type=-");
+    expect(backend.getStatus().detailText).toContain(
+      'stderr_preview="preview startup stderr clue"',
+    );
+  });
+
+  it("reuses a successful explicit preflight across preview backend instances", async () => {
+    const calls = [];
+    const sharedOptions = {
+      jetsonRuntimeAppPath: "/repo/jetson_runtime/app.py",
+      jetsonRuntimeConfigPath: "/repo/jetson_runtime/config/reconnect_camera_config.json",
+      jetsonRuntimePythonBin: "python3",
+      jetsonPreviewEnabled: true,
+      fps: 2,
+    };
+    const firstBackend = new JetsonRuntimeCaptureBackend(sharedOptions, {
+      execFileImpl: createExecFileStub(calls),
+      spawnImpl: createSpawnStub(),
+    });
+
+    await firstBackend.start();
+    await firstBackend.runPreflight();
+    await firstBackend.stop();
+
+    const secondBackend = new JetsonRuntimeCaptureBackend(sharedOptions, {
+      execFileImpl: createExecFileStub(calls),
+      spawnImpl: createSpawnStub(),
+    });
+
+    await secondBackend.start();
+
+    expect(
+      calls.filter((args) => {
+        return args.includes("--mode") && args.includes("preflight");
+      }),
+    ).toHaveLength(1);
+    expect(secondBackend.getStatus().startupValidated).toBe(true);
+    expect(secondBackend.getStatus().preflightOverallStatus).toBe("pass");
+
+    await secondBackend.stop();
+  });
+
+  it("annotates preview continuity and observed availability fps", async () => {
+    let availabilityIndex = 0;
+    const backend = new JetsonRuntimeCaptureBackend(
+      {
+        jetsonRuntimeAppPath: "/repo/jetson_runtime/app.py",
+        jetsonRuntimeConfigPath: "/repo/jetson_runtime/config/camera_config.json",
+        jetsonRuntimePythonBin: "python3",
+        jetsonPreviewEnabled: true,
+        fps: 60,
+      },
+      {
+        execFileImpl: createExecFileStub([]),
+        spawnImpl: createSpawnStub({
+          previewPublisherEvents: [
+            createPreviewPublisherStatusEvent("starting"),
+            createPreviewPublisherFramePayload(),
+            createPreviewPublisherFramePayload({
+              frame_id: 2,
+              timestamp_ms: 1710201600017,
+              published_at_ms: 1710201600033,
+              left: {
+                sequence_id: 2,
+                received_at_ms: 1710201600017,
+              },
+              right: {
+                sequence_id: 2,
+                received_at_ms: 1710201600017,
+              },
+            }),
+          ],
+        }),
+        nowFn: () => 1710201600042 + availabilityIndex++,
+      },
+    );
+
+    await backend.start();
+    const capturedPair = await backend.captureStereoPair();
+
+    expect(capturedPair.extras.previewFrameId).toBe(2);
+    expect(capturedPair.extras.previewFrameIdDelta).toBe(1);
+    expect(capturedPair.extras.previewFrameGapFromPrevious).toBe(0);
+    expect(capturedPair.extras.previewFrameEmitCompleteAtMs).toBe(1710201600033);
+    expect(capturedPair.extras.previewAvailabilityFpsObserved).toBeTypeOf("number");
+    expect(capturedPair.extras.previewAvailabilityFpsObserved).toBeGreaterThan(0);
+
+    await backend.stop();
+  });
+
+  it("maps capture-origin preview timing metadata when the preview publisher provides it", async () => {
+    const senderReceivedAtMs = 1710201600100;
     const backend = new JetsonRuntimeCaptureBackend(
       {
         jetsonRuntimeAppPath: "/repo/jetson_runtime/app.py",
@@ -168,24 +418,95 @@ describe("JetsonRuntimeCaptureBackend", () => {
         spawnImpl: createSpawnStub({
           previewPublisherEvents: [
             createPreviewPublisherStatusEvent("starting"),
-            createPreviewPublisherFramePayload(),
+            createPreviewPublisherFramePayload({
+              capture_pts_available: true,
+              capture_pts_source: "gstreamer_buffer_pts_clock_mapped_ms",
+              capture_pts_ms: 1710201599980,
+            }),
           ],
         }),
+        nowFn: () => senderReceivedAtMs,
       },
     );
 
     await backend.start();
     const capturedPair = await backend.captureStereoPair();
+
+    expect(capturedPair.extras.capturePtsAvailable).toBe(true);
+    expect(capturedPair.extras.previewCapturePtsAvailable).toBe(true);
+    expect(capturedPair.extras.capturePtsSource).toBe(
+      "gstreamer_buffer_pts_clock_mapped_ms",
+    );
+    expect(capturedPair.extras.previewCapturePtsSource).toBe(
+      "gstreamer_buffer_pts_clock_mapped_ms",
+    );
+    expect(capturedPair.extras.capturePtsMs).toBe(1710201599980);
+    expect(capturedPair.extras.previewCapturePtsMs).toBe(1710201599980);
+
+    await backend.stop();
+  });
+
+  it("drops stale shared-memory waiter frames and resolves on the next preview frame", async () => {
+    const controlledPublisher = createControlledPreviewPublisherSpawnStub();
+    const backend = new JetsonRuntimeCaptureBackend(
+      {
+        jetsonRuntimeAppPath: "/repo/jetson_runtime/app.py",
+        jetsonRuntimeConfigPath: "/repo/jetson_runtime/config/camera_config.json",
+        jetsonRuntimePythonBin: "python3",
+        jetsonPreviewEnabled: true,
+        fps: 60,
+      },
+      {
+        execFileImpl: createExecFileStub([]),
+        spawnImpl: controlledPublisher.spawnImpl,
+        nowFn: () => 1710201600100,
+      },
+    );
+
+    await backend.start();
+
+    let readAttempts = 0;
+    backend.previewPublisher.sharedMemoryTransport = {
+      readFramePair() {
+        readAttempts += 1;
+        if (readAttempts === 1) {
+          throw new PreviewSharedMemoryStaleFrameError(
+            "Preview shared-memory slot generation mismatch. expected=1 actual=4",
+          );
+        }
+        return {
+          leftBytes: Buffer.from("left-preview-frame", "utf8"),
+          rightBytes: Buffer.from("right-preview-frame", "utf8"),
+        };
+      },
+      close() {},
+    };
+
+    const capturePromise = backend.captureStereoPair();
+    controlledPublisher.emitPreviewEvent(createPreviewPublisherFramePayload());
+    controlledPublisher.emitPreviewEvent(
+      createPreviewPublisherFramePayload({
+        frame_id: 2,
+        timestamp_ms: 1710201600017,
+        published_at_ms: 1710201600033,
+        left: {
+          sequence_id: 2,
+          received_at_ms: 1710201600017,
+        },
+        right: {
+          sequence_id: 2,
+          received_at_ms: 1710201600017,
+        },
+      }),
+    );
+
+    const capturedPair = await capturePromise;
     const status = backend.getStatus();
 
-    expect(backend.shouldAutoSendFrames()).toBe(true);
-    expect(capturedPair.left.byteSize).toBeGreaterThan(0);
-    expect(capturedPair.right.byteSize).toBeGreaterThan(0);
-    expect(capturedPair.tags).toContain("runtime_preview");
-    expect(status.bridgeMode).toBe("jetson_runtime_preview_bridge");
-    expect(status.frameSourceMode).toBe("camera");
+    expect(capturedPair.extras.previewFrameId).toBe(2);
+    expect(readAttempts).toBe(2);
+    expect(status.captureHealthState).toBe("healthy");
     expect(status.detailText).toContain("Jetson preview live.");
-    expect(status.capturesSucceeded).toBe(1);
 
     await backend.stop();
   });
@@ -366,6 +687,55 @@ function createSpawnStub(options = {}) {
       return true;
     };
     return child;
+  };
+}
+
+function createControlledPreviewPublisherSpawnStub() {
+  let previewChild;
+  let previewSharedMemoryArgs;
+
+  return {
+    spawnImpl: (_command, args) => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.exitCode = null;
+      child.signalCode = null;
+      const joined = args.join(" ");
+
+      if (joined.includes("stereo-preview-publisher")) {
+        previewChild = child;
+        previewSharedMemoryArgs = parsePreviewSharedMemoryArgs(args);
+        process.nextTick(() => {
+          child.stdout.write(
+            encodePreviewPublisherEvent(
+              createPreviewPublisherStatusEvent("starting"),
+              previewSharedMemoryArgs,
+            ),
+          );
+        });
+      }
+
+      child.kill = (signal) => {
+        child.signalCode = signal;
+        process.nextTick(() => {
+          child.stdout.end();
+          child.stderr.end();
+          child.exitCode = 0;
+          child.emit("close", 0, signal);
+        });
+        return true;
+      };
+      return child;
+    },
+    emitPreviewEvent(event) {
+      if (!previewChild) {
+        throw new Error("Preview publisher child is not ready.");
+      }
+      previewChild.stdout.write(
+        encodePreviewPublisherEvent(event, previewSharedMemoryArgs),
+      );
+    },
   };
 }
 
@@ -585,19 +955,30 @@ function createPreviewPublisherStatusEvent(previewState) {
   };
 }
 
-function createPreviewPublisherFramePayload() {
+function createPreviewPublisherFramePayload(overrides = {}) {
+  const leftOverrides = overrides.left ?? {};
+  const rightOverrides = overrides.right ?? {};
   return {
+    ...overrides,
     event_type: "preview_frame",
     mode: "stereo-preview-publisher",
     transport_mode: "shared_memory",
-    frame_id: 1,
-    timestamp_ms: 1710201600000,
+    frame_id: overrides.frame_id ?? 1,
+    timestamp_ms: overrides.timestamp_ms ?? 1710201600000,
+    preview_received_ms:
+      overrides.preview_received_ms ?? overrides.timestamp_ms ?? 1710201600000,
+    published_at_ms: overrides.published_at_ms ?? 1710201600016,
+    timing_debug_enabled: overrides.timing_debug_enabled ?? true,
+    capture_pts_available: overrides.capture_pts_available ?? false,
+    capture_pts_source:
+      overrides.capture_pts_source ??
+      "unavailable_current_gst_launch_fdsink_preview_path",
     profile_name: "headset_preview_720p60",
     publish_fps: 2,
     left: {
       eye: "left",
-      sequence_id: 1,
-      received_at_ms: 1710201600000,
+      sequence_id: leftOverrides.sequence_id ?? 1,
+      received_at_ms: leftOverrides.received_at_ms ?? 1710201600000,
       mime_type: "image/jpeg",
       image_width: 1280,
       image_height: 720,
@@ -606,8 +987,8 @@ function createPreviewPublisherFramePayload() {
     },
     right: {
       eye: "right",
-      sequence_id: 1,
-      received_at_ms: 1710201600000,
+      sequence_id: rightOverrides.sequence_id ?? 1,
+      received_at_ms: rightOverrides.received_at_ms ?? 1710201600000,
       mime_type: "image/jpeg",
       image_width: 1280,
       image_height: 720,

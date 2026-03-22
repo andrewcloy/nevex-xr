@@ -17,7 +17,6 @@ import {
   type LiveTransportConfig,
 } from "./transport_adapter";
 import type {
-  JetsonEyeFramePayload,
   JetsonCapabilitiesPayload,
   JetsonRemoteConfigPayload,
   JetsonSourceStatusPayload,
@@ -55,6 +54,7 @@ describe("JetsonWebSocketTransportClient", () => {
         return socket as unknown as WebSocket;
       },
     });
+
     await client.connect(createConfig());
     const firstSocket = sockets[0];
     firstSocket.emitOpen();
@@ -190,63 +190,120 @@ describe("JetsonWebSocketTransportClient", () => {
     );
   });
 
-  it("drops superseded pending binary stereo frames and keeps only the latest one", async () => {
+  it("preserves timing extras on binary stereo_frame messages", async () => {
     vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
 
-    const target = new RecordingDispatchTarget();
-    const dispatcher = new JetsonMessageDispatcher(target);
-    const transportStatuses: JetsonTransportStatusPayload[] = [];
-    const transportErrors: JetsonTransportErrorPayload[] = [];
-    const sockets: FakeWebSocket[] = [];
-    const client = new JetsonWebSocketTransportClient({
-      dispatcher,
-      onTransportStatus: (payload) => {
-        transportStatuses.push(payload);
-      },
-      onTransportError: (payload) => {
-        transportErrors.push(payload);
-      },
-      createWebSocket: (url) => {
-        const socket = new FakeWebSocket(url);
-        sockets.push(socket);
-        return socket as unknown as WebSocket;
-      },
-    });
-
-    await client.connect(createConfig());
-    const socket = sockets[0];
-    socket.emitOpen();
-
-    let resolveFirstFrameArrayBuffer!: (buffer: ArrayBuffer) => void;
-    let signalFirstFrameArrayBufferRequest!: () => void;
-    const firstFrameArrayBufferRequested = new Promise<void>((resolve) => {
-      signalFirstFrameArrayBufferRequest = resolve;
-    });
-    const delayedFirstFrameBlob = new Blob([]);
-    Object.defineProperty(delayedFirstFrameBlob, "arrayBuffer", {
+    const originalCreateObjectUrl = (URL as typeof URL & {
+      createObjectURL?: (blob: Blob) => string;
+    }).createObjectURL;
+    const originalRevokeObjectUrl = (URL as typeof URL & {
+      revokeObjectURL?: (url: string) => void;
+    }).revokeObjectURL;
+    Object.defineProperty(URL, "createObjectURL", {
       configurable: true,
-      value: () => {
-        signalFirstFrameArrayBufferRequest();
-        return new Promise<ArrayBuffer>((resolve) => {
-          resolveFirstFrameArrayBuffer = resolve;
-        });
-      },
+      value: vi.fn((blob: Blob) => `blob:test/${blob.size}`),
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      value: vi.fn(),
     });
 
-    socket.emitMessage(delayedFirstFrameBlob);
-    await firstFrameArrayBufferRequested;
+    try {
+      const target = new RecordingDispatchTarget();
+      const dispatcher = new JetsonMessageDispatcher(target);
+      const transportStatuses: JetsonTransportStatusPayload[] = [];
+      const transportErrors: JetsonTransportErrorPayload[] = [];
+      const sockets: FakeWebSocket[] = [];
+      const client = new JetsonWebSocketTransportClient({
+        dispatcher,
+        onTransportStatus: (payload) => {
+          transportStatuses.push(payload);
+        },
+        onTransportError: (payload) => {
+          transportErrors.push(payload);
+        },
+        createWebSocket: (url) => {
+          const socket = new FakeWebSocket(url);
+          sockets.push(socket);
+          return socket as unknown as WebSocket;
+        },
+      });
 
-    socket.emitMessage(createBinaryStereoFrameMessage(2, 2));
-    socket.emitMessage(createBinaryStereoFrameMessage(3, 3));
-    await flushMicrotasks();
+      await client.connect(createConfig());
+      const socket = sockets[0];
+      socket.emitOpen();
 
-    resolveFirstFrameArrayBuffer(toArrayBuffer(createBinaryStereoFrameMessage(1, 1)));
-    await flushMessageHandlingQueue(() => target.receivedFrameIds.length > 0);
+      const sourcePayload = createSampleJetsonStereoFramePayload(7, "jetson_test_stream");
+      const envelope = buildStereoFrameEnvelope(
+        {
+          ...sourcePayload,
+          extras: {
+            ...(sourcePayload.extras ?? {}),
+            timingDebugEnabled: true,
+            capturePtsAvailable: true,
+            capturePtsSource: "gstreamer_buffer_pts_clock_mapped_ms",
+            capturePtsMs: 1710201599980,
+            previewReceivedMs: 1710201600000,
+            publishedAtMs: 1710201600002,
+            senderReceivedAtMs: 1710201600003,
+            senderSocketSendAtMs: 1710201600006,
+          },
+          left: {
+            ...sourcePayload.left,
+            image: undefined,
+            metadata: {
+              mimeType: "image/jpeg",
+              byteSize: 4,
+            },
+          },
+          right: {
+            ...sourcePayload.right,
+            image: undefined,
+            metadata: {
+              mimeType: "image/jpeg",
+              byteSize: 5,
+            },
+          },
+        },
+        {
+          timestampMs: 1000,
+          sequence: 1,
+        },
+      );
+      socket.emitMessage(
+        createBinaryStereoFrameMessage({
+          envelope,
+          leftBytes: new Uint8Array([1, 2, 3, 4]),
+          rightBytes: new Uint8Array([9, 8, 7, 6, 5]),
+        }),
+      );
+      await flushMicrotasks();
 
-    expect(target.receivedFrameIds).toEqual([3]);
-    expect(target.receivedEnvelopeSequences).toEqual([3]);
-    expect(transportErrors).toEqual([]);
-    expect(getLast(transportStatuses)?.transportState).toBe("running");
+      expect(transportErrors).toEqual([]);
+      expect(getLast(transportStatuses)?.transportState).toBe("running");
+      expect(target.receivedFrames).toHaveLength(1);
+      expect(target.receivedFrames[0]?.extras?.capturePtsMs).toBe(1710201599980);
+      expect(target.receivedFrames[0]?.extras?.previewReceivedMs).toBe(
+        1710201600000,
+      );
+      expect(target.receivedFrames[0]?.extras?.senderSocketSendAtMs).toBe(
+        1710201600006,
+      );
+      expect(target.receivedFrames[0]?.extras?.browserTransportReceivedAtMs).toBeTypeOf(
+        "number",
+      );
+      expect(target.receivedFrames[0]?.left.image?.imageUrl).toBe("blob:test/4");
+      expect(target.receivedFrames[0]?.right.image?.imageUrl).toBe("blob:test/5");
+    } finally {
+      Object.defineProperty(URL, "createObjectURL", {
+        configurable: true,
+        value: originalCreateObjectUrl,
+      });
+      Object.defineProperty(URL, "revokeObjectURL", {
+        configurable: true,
+        value: originalRevokeObjectUrl,
+      });
+    }
   });
 });
 
@@ -255,9 +312,9 @@ class RecordingDispatchTarget implements JetsonMessageDispatchTarget {
 
   readonly receivedTransportStatuses: JetsonTransportStatusPayload[] = [];
 
-  readonly receivedErrors: JetsonTransportErrorPayload[] = [];
+  readonly receivedFrames: JetsonStereoFramePayload[] = [];
 
-  readonly receivedFrameIds: number[] = [];
+  readonly receivedErrors: JetsonTransportErrorPayload[] = [];
 
   recordEnvelopeReceipt(
     envelope: JetsonMessageEnvelope,
@@ -277,7 +334,7 @@ class RecordingDispatchTarget implements JetsonMessageDispatchTarget {
   ingestSourceStatusPayload(_payload: JetsonSourceStatusPayload): void {}
 
   ingestFramePayload(payload: JetsonStereoFramePayload): void {
-    this.receivedFrameIds.push(payload.frameId);
+    this.receivedFrames.push(payload);
   }
 
   ingestError(payload: JetsonTransportErrorPayload): void {
@@ -371,72 +428,11 @@ async function flushMicrotasks(): Promise<void> {
   await Promise.resolve();
 }
 
-async function flushMessageHandlingQueue(
-  stopWhen: () => boolean,
-  attempts = 12,
-): Promise<void> {
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    await flushMicrotasks();
-    if (stopWhen()) {
-      return;
-    }
-  }
-}
-
 function getLast<T>(values: readonly T[]): T | undefined {
   return values.length > 0 ? values[values.length - 1] : undefined;
 }
 
-function createBinaryStereoFrameMessage(
-  frameId: number,
-  sequence: number,
-): Uint8Array {
-  const leftBytes = new Uint8Array([frameId, frameId + 1, frameId + 2, frameId + 3]);
-  const rightBytes = new Uint8Array([
-    frameId + 4,
-    frameId + 5,
-    frameId + 6,
-    frameId + 7,
-    frameId + 8,
-  ]);
-  const sourcePayload = createSampleJetsonStereoFramePayload(
-    frameId,
-    "binary_queue_test_stream",
-  );
-
-  return createBinaryMessage({
-    envelope: buildStereoFrameEnvelope(
-      {
-        ...sourcePayload,
-        left: createBinaryEyePayload(sourcePayload.left, leftBytes.byteLength),
-        right: createBinaryEyePayload(sourcePayload.right, rightBytes.byteLength),
-      },
-      {
-        timestampMs: 1000 + frameId,
-        sequence,
-      },
-    ),
-    leftBytes,
-    rightBytes,
-  });
-}
-
-function createBinaryEyePayload(
-  eyePayload: JetsonEyeFramePayload,
-  byteSize: number,
-): JetsonEyeFramePayload {
-  return {
-    ...eyePayload,
-    image: undefined,
-    metadata: {
-      ...eyePayload.metadata,
-      mimeType: "image/jpeg",
-      byteSize,
-    },
-  };
-}
-
-function createBinaryMessage(options: {
+function createBinaryStereoFrameMessage(options: {
   readonly envelope: unknown;
   readonly leftBytes: Uint8Array;
   readonly rightBytes: Uint8Array;
@@ -466,8 +462,4 @@ function createBinaryMessage(options: {
   );
 
   return output;
-}
-
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
 }

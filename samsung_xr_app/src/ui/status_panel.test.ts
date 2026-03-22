@@ -101,6 +101,65 @@ describe("StatusPanelController", () => {
     diagnosticsStore.dispose();
   });
 
+  it("surfaces timing debug extras from the live stereo frame path", () => {
+    const settingsStore = new SettingsStore({
+      sourceMode: "live",
+    });
+    const diagnosticsStore = new DiagnosticsStore(settingsStore);
+    const statusPanel = new StatusPanelController(
+      settingsStore,
+      diagnosticsStore,
+      createNoopActions(),
+    );
+    const telemetryReceivedAtMs = Date.now();
+
+    diagnosticsStore.recordViewerSnapshot(
+      createViewerSnapshot(
+        "running",
+        "healthy",
+        telemetryReceivedAtMs,
+        {
+          captureBackendName: "jetson",
+          bridgeMode: "jetson_runtime_preview_bridge",
+          frameSourceMode: "camera",
+          frameSourceName: "jetson_runtime_preview",
+        },
+        {
+          captureBackend: "jetson",
+          bridgeMode: "jetson_runtime_preview_bridge",
+          timingDebugEnabled: true,
+          capturePtsAvailable: true,
+          capturePtsSource: "gstreamer_buffer_pts_clock_mapped_ms",
+          capturePtsMs: 1710201599980,
+          previewReceivedMs: 1710201600000,
+          publishedAtMs: 1710201600002,
+          senderReceivedAtMs: 1710201600003,
+          senderSocketSendAtMs: 1710201600006,
+          browserTransportReceivedAtMs: 1710201600008,
+          viewerPresentedAtMs: 1710201600009,
+        },
+      ),
+    );
+
+    expect(statusPanel.getSnapshot().lines).toContain("timingDebugEnabled: true");
+    expect(statusPanel.getSnapshot().lines).toContain("capturePtsMs: 1710201599980");
+    expect(statusPanel.getSnapshot().lines).toContain(
+      "previewReceivedMs: 1710201600000",
+    );
+    expect(statusPanel.getSnapshot().lines).toContain(
+      "senderSocketSendAtMs: 1710201600006",
+    );
+    expect(statusPanel.getSnapshot().lines).toContain(
+      "browserTransportReceivedAtMs: 1710201600008",
+    );
+    expect(statusPanel.getSnapshot().lines).toContain(
+      "viewerPresentedAtMs: 1710201600009",
+    );
+
+    statusPanel.dispose();
+    diagnosticsStore.dispose();
+  });
+
   it("shows runtime source mode, bridge mode, backend, frame geometry, and fallback state", () => {
     const settingsStore = new SettingsStore({
       sourceMode: "live",
@@ -555,84 +614,6 @@ describe("StatusPanelController", () => {
     expect(snapshot.jetsonControlModeText).toBe("Active (preview bridge)");
     expect(snapshot.jetsonOperatorControlsAvailable).toBe(true);
     expect(snapshot.runtimeOperationText).toBe("Camera runtime");
-
-    statusPanel.dispose();
-    diagnosticsStore.dispose();
-  });
-
-  it("shows transport lifecycle stages from connect through first frame and reconnect", () => {
-    const settingsStore = new SettingsStore({
-      sourceMode: "live",
-      liveTransportAdapterType: "jetson_stub",
-      liveTransportAdapterDisplayName: "Jetson WebSocket Transport Adapter",
-    });
-    const diagnosticsStore = new DiagnosticsStore(settingsStore);
-    const statusPanel = new StatusPanelController(
-      settingsStore,
-      diagnosticsStore,
-      createNoopActions(),
-    );
-
-    expect(statusPanel.getSnapshot().transportLifecycleText).toBe(
-      "Transport disconnected",
-    );
-
-    settingsStore.update({
-      liveTransportStatusState: "connecting",
-      liveTransportConnected: false,
-      liveTransportStatusText:
-        "Connecting WebSocket transport to ws://192.168.1.56:8090/jetson/messages...",
-    });
-    expect(statusPanel.getSnapshot().transportLifecycleText).toBe(
-      "Transport connecting",
-    );
-
-    settingsStore.update({
-      liveTransportStatusState: "running",
-      liveTransportConnected: true,
-      liveTransportStatusText:
-        "WebSocket transport connected to ws://192.168.1.56:8090/jetson/messages.",
-    });
-    expect(statusPanel.getSnapshot().transportLifecycleText).toBe("WebSocket open");
-
-    settingsStore.update({
-      liveTransportLastMessageType: "capabilities",
-      liveTransportLastMessageTimestampMs: Date.now(),
-    });
-    expect(statusPanel.getSnapshot().transportLifecycleText).toBe(
-      "Awaiting first frame",
-    );
-
-    diagnosticsStore.recordViewerSnapshot(
-      createViewerSnapshot("running", "healthy", Date.now(), {}, {
-        bridgeMode: "jetson_runtime_preview_bridge",
-      }),
-    );
-    expect(statusPanel.getSnapshot().transportLifecycleText).toBe(
-      "Receiving stereo_frame",
-    );
-    expect(statusPanel.getSnapshot().lines).toContain(
-      "Transport lifecycle: Receiving stereo_frame",
-    );
-
-    settingsStore.update({
-      liveTransportStatusState: "reconnecting",
-      liveTransportConnected: false,
-      liveTransportStatusText:
-        "WebSocket transport disconnected. Retrying in 1500 ms...",
-    });
-    expect(statusPanel.getSnapshot().transportLifecycleText).toBe(
-      "Retry scheduled (1500 ms)",
-    );
-
-    settingsStore.update({
-      liveTransportStatusState: "stopped",
-      liveTransportConnected: false,
-      liveTransportStatusText: "WebSocket transport disconnected.",
-    });
-    expect(statusPanel.getSnapshot().transportLifecycleText).toBe(
-      "WebSocket closed",
-    );
 
     statusPanel.dispose();
     diagnosticsStore.dispose();

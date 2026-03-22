@@ -22,6 +22,13 @@ import { createThermalFrameProvider } from "./thermal/thermal_frame_provider_fac
 
 const MIN_SOURCE_STATUS_HEARTBEAT_INTERVAL_MS = 250;
 const MAX_SOURCE_STATUS_HEARTBEAT_INTERVAL_MS = 1000;
+const SAME_REMOTE_PREVIEW_HANDOFF_WAIT_MS = 750;
+const SAME_REMOTE_PREVIEW_SESSION_PRESERVE_MS = 5000;
+const PREVIEW_OWNERSHIP_RECHECK_INTERVAL_MS = 25;
+const SOCKET_BINARY_DEBUG_SAMPLE_LIMIT = 3;
+const SOCKET_CLOSE_REASON_PREVIEW_CHARS = 160;
+const SIGNAL_SHUTDOWN_FORCE_SOCKET_CLOSE_DELAY_MS = 1000;
+const SIGNAL_SHUTDOWN_GRACE_MS = 4000;
 const SOURCE_STATUS_CAMERA_TELEMETRY_NON_NEGATIVE_NUMBER_FIELDS = new Set([
   "capturesAttempted",
   "capturesSucceeded",
@@ -70,12 +77,21 @@ export async function startJetsonSenderRuntime(config) {
     port: config.port,
     path: config.path,
   });
+  const activeConnectionShutdowns = new Set();
+  const previewOwnershipState = createPreviewOwnershipState();
+  const signalHandlers = new Map();
+  let signalShutdownPromise;
 
   server.on("connection", (socket, request) => {
+    const remoteAddress = resolveClientRemoteAddress(request);
     void handleClientConnection({
       socket,
       config,
-      remoteLabel: `${request.socket.remoteAddress ?? "unknown"}:${request.socket.remotePort ?? "?"}`,
+      connectionId: previewOwnershipState.nextConnectionId++,
+      remoteAddress,
+      remoteLabel: `${remoteAddress ?? "unknown"}:${request.socket.remotePort ?? "?"}`,
+      activeConnectionShutdowns,
+      previewOwnershipState,
     }).catch((error) => {
       console.error("[sender-prototype] unhandled client connection error:", error);
     });
@@ -85,13 +101,89 @@ export async function startJetsonSenderRuntime(config) {
     console.error("[sender-prototype] server error:", error);
   });
 
-  for (const signal of ["SIGINT", "SIGTERM"]) {
-    process.on(signal, () => {
-      console.log(`[sender-prototype] shutting down on ${signal}`);
-      server.close(() => {
-        process.exit(0);
+  const removeSignalHandlers = () => {
+    for (const [signal, handler] of signalHandlers) {
+      process.removeListener(signal, handler);
+    }
+    signalHandlers.clear();
+  };
+
+  server.once("close", removeSignalHandlers);
+
+  const shutdownOnSignal = (signal) => {
+    if (signalShutdownPromise) {
+      return signalShutdownPromise;
+    }
+
+    console.log(`[sender-prototype] shutting down on ${signal}`);
+    signalShutdownPromise = (async () => {
+      const serverClosedPromise = new Promise((resolve) => {
+        try {
+          server.close(() => {
+            resolve(undefined);
+          });
+        } catch {
+          resolve(undefined);
+        }
       });
+
+      const connectionShutdownPromises = Array.from(activeConnectionShutdowns, (shutdownConnection) => {
+        return Promise.resolve()
+          .then(() => shutdownConnection())
+          .catch(() => {});
+      });
+
+      for (const client of server.clients) {
+        try {
+          client.close(1001, "server_shutdown");
+        } catch {}
+      }
+
+      const forceSocketCloseTimer = setTimeout(() => {
+        for (const client of server.clients) {
+          if (client.readyState !== WebSocket.CLOSED) {
+            try {
+              client.terminate();
+            } catch {}
+          }
+        }
+      }, SIGNAL_SHUTDOWN_FORCE_SOCKET_CLOSE_DELAY_MS);
+      forceSocketCloseTimer.unref?.();
+
+      const shutdownDeadlinePromise = new Promise((resolve) => {
+        const deadlineTimer = setTimeout(() => {
+          resolve(undefined);
+        }, SIGNAL_SHUTDOWN_GRACE_MS);
+        deadlineTimer.unref?.();
+      });
+
+      await Promise.race([
+        Promise.allSettled([serverClosedPromise, ...connectionShutdownPromises]),
+        shutdownDeadlinePromise,
+      ]);
+      await disposePreservedWarmPreviewSession({
+        previewOwnershipState,
+        reason: `server_shutdown_${signal.toLowerCase()}`,
+      }).catch(() => {});
+
+      clearTimeout(forceSocketCloseTimer);
+      removeSignalHandlers();
+      process.exit(0);
+    })().catch((error) => {
+      console.error(`[sender-prototype] shutdown on ${signal} failed:`, error);
+      removeSignalHandlers();
+      process.exit(1);
     });
+
+    return signalShutdownPromise;
+  };
+
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    const handler = () => {
+      void shutdownOnSignal(signal);
+    };
+    signalHandlers.set(signal, handler);
+    process.on(signal, handler);
   }
 
   return server;
@@ -211,10 +303,53 @@ export async function runJetsonSenderRuntimeCli(
 }
 
 async function handleClientConnection(options) {
-  const { socket, config, remoteLabel } = options;
-  const frameProvider = createFrameProvider(config);
-  const thermalFrameProvider = createThermalFrameProvider(config);
-  const irIlluminatorController = createIrIlluminatorController(config);
+  const {
+    socket,
+    config: baseConfig,
+    connectionId,
+    remoteAddress,
+    remoteLabel,
+    activeConnectionShutdowns,
+    previewOwnershipState,
+  } = options;
+  const previewAccess = await resolvePreviewAccessForConnection({
+    config: baseConfig,
+    connectionId,
+    remoteAddress,
+    remoteLabel,
+    previewOwnershipState,
+  });
+  if (previewAccess.rejectConnection) {
+    console.log(
+      `[sender-prototype] preview reconnect rejected for ${remoteLabel}: ${previewAccess.rejectionReasonText ?? "preview handoff failed"}.`,
+    );
+    try {
+      socket.close(1013, "preview_handoff_failed");
+    } catch {}
+    return;
+  }
+  const config = previewAccess.connectionConfig;
+  const previewRuntimeSession =
+    previewAccess.reusedPreviewRuntimeSession ??
+    (shouldManageWarmPreviewSession({
+      config,
+      previewOwnerClaimed: previewAccess.previewOwnerClaimed,
+    })
+      ? createWarmPreviewSession({
+          connectionId,
+          config,
+          remoteAddress,
+          remoteLabel,
+        })
+      : undefined);
+  const frameProvider = previewRuntimeSession?.frameProvider ?? createFrameProvider(config);
+  const thermalFrameProvider =
+    previewRuntimeSession?.thermalFrameProvider ??
+    createThermalFrameProvider(config);
+  const irIlluminatorController =
+    previewRuntimeSession?.irIlluminatorController ??
+    createIrIlluminatorController(config);
+  const reusedWarmPreviewSession = Boolean(previewAccess.reusedPreviewRuntimeSession);
   let sequence = 0;
   let frameId = 0;
   let frameTimer;
@@ -223,9 +358,347 @@ async function handleClientConnection(options) {
   let lastHealthTransitionKey;
   let heartbeatDropLogged = false;
   let warnedOversize = false;
+  let clientShuttingDown = false;
+  let shutdownPromise;
+  let shutdownLogEmitted = false;
+  let lastSenderFrameReadyAtMs;
+  let senderObservedSendFps;
+  let lastPreviewFrameIdSent;
+  let previewOwnerClaimed = previewAccess.previewOwnerClaimed;
   const connectionStartedAtMs = Date.now();
+  const socketBinaryDebug = {
+    jsonSendSuccessCount: 0,
+    jsonSendErrorCount: 0,
+    firstJsonSendSuccessAtMs: undefined,
+    firstJsonSendSuccessType: undefined,
+    firstJsonSendSuccessBytes: undefined,
+    lastJsonSendSuccessAtMs: undefined,
+    lastJsonSendSuccessType: undefined,
+    binarySendAttemptCount: 0,
+    binarySendSuccessCount: 0,
+    binarySendErrorCount: 0,
+    firstBinarySendAttemptAtMs: undefined,
+    firstBinarySendAttemptFrameId: undefined,
+    firstBinarySendAttemptPreviewFrameId: undefined,
+    firstBinarySendAttemptBytes: undefined,
+    firstBinarySendSuccessAtMs: undefined,
+    firstBinarySendSuccessFrameId: undefined,
+    firstBinarySendSuccessPreviewFrameId: undefined,
+    firstBinarySendSuccessBytes: undefined,
+    firstBinarySendErrorAtMs: undefined,
+    firstBinarySendErrorFrameId: undefined,
+    firstBinarySendErrorPreviewFrameId: undefined,
+    firstBinarySendErrorBytes: undefined,
+    firstBinarySendErrorCode: undefined,
+    firstBinarySendErrorMessage: undefined,
+    closeObservedAtMs: undefined,
+    closeCode: undefined,
+    closeReason: undefined,
+    firstSocketErrorAtMs: undefined,
+    firstSocketErrorCode: undefined,
+    firstSocketErrorMessage: undefined,
+  };
+
+  const resolveConnectionElapsedMs = (timestampMs = Date.now()) => {
+    return Math.max(0, Math.round(timestampMs - connectionStartedAtMs));
+  };
+
+  const truncateSocketDebugText = (value) => {
+    if (typeof value !== "string" || value.length === 0) {
+      return "-";
+    }
+
+    const normalized = value.replace(/\s+/g, " ").trim();
+    if (normalized.length <= SOCKET_CLOSE_REASON_PREVIEW_CHARS) {
+      return normalized;
+    }
+    return `${normalized.slice(0, SOCKET_CLOSE_REASON_PREVIEW_CHARS - 3)}...`;
+  };
+
+  const resolveSocketCloseReasonText = (reason) => {
+    if (Buffer.isBuffer(reason)) {
+      return truncateSocketDebugText(reason.toString("utf8"));
+    }
+    if (typeof reason === "string") {
+      return truncateSocketDebugText(reason);
+    }
+    return "-";
+  };
+
+  const resolveBinaryByteLength = (value) => {
+    if (Buffer.isBuffer(value)) {
+      return value.length;
+    }
+    if (value && typeof value === "object" && typeof value.byteLength === "number") {
+      return value.byteLength;
+    }
+    return 0;
+  };
+
+  const logSocketBinaryDebug = (label, fields = []) => {
+    console.log(
+      `[sender-binary-debug] ${label} for ${remoteLabel}: ${fields.join(" ")}`.trim(),
+    );
+  };
+
+  const recordProviderReadyDebug = (providerStatus) => {
+    logSocketBinaryDebug("provider ready", [
+      `after=${resolveConnectionElapsedMs()}ms`,
+      `source_state=${resolveSourceState(providerStatus)}`,
+      `capture_health=${providerStatus.captureHealthState ?? "-"}`,
+      `status="${truncateSocketDebugText(providerStatus.detailText)}"`,
+    ]);
+  };
+
+  const recordJsonSendSuccess = (envelope, byteSize) => {
+    const completedAtMs = Date.now();
+    const messageType =
+      typeof envelope?.messageType === "string" && envelope.messageType.length > 0
+        ? envelope.messageType
+        : "unknown";
+    socketBinaryDebug.jsonSendSuccessCount += 1;
+    socketBinaryDebug.lastJsonSendSuccessAtMs = completedAtMs;
+    socketBinaryDebug.lastJsonSendSuccessType = messageType;
+    if (socketBinaryDebug.firstJsonSendSuccessAtMs !== undefined) {
+      return;
+    }
+
+    socketBinaryDebug.firstJsonSendSuccessAtMs = completedAtMs;
+    socketBinaryDebug.firstJsonSendSuccessType = messageType;
+    socketBinaryDebug.firstJsonSendSuccessBytes = byteSize;
+    logSocketBinaryDebug("first json send success", [
+      `after=${resolveConnectionElapsedMs(completedAtMs)}ms`,
+      `message_type=${messageType}`,
+      `bytes=${byteSize}`,
+      `buffered_amount=${socket.bufferedAmount ?? 0}`,
+    ]);
+  };
+
+  const recordJsonSendError = (error, envelope, byteSize) => {
+    socketBinaryDebug.jsonSendErrorCount += 1;
+    if (socketBinaryDebug.jsonSendErrorCount !== 1) {
+      return;
+    }
+
+    const errorCode =
+      error && typeof error === "object" && typeof error.code === "string"
+        ? error.code
+        : "-";
+    const errorMessage =
+      error instanceof Error ? truncateSocketDebugText(error.message) : truncateSocketDebugText(String(error));
+    const messageType =
+      typeof envelope?.messageType === "string" && envelope.messageType.length > 0
+        ? envelope.messageType
+        : "unknown";
+    logSocketBinaryDebug("first json send error", [
+      `after=${resolveConnectionElapsedMs()}ms`,
+      `message_type=${messageType}`,
+      `bytes=${byteSize}`,
+      `code=${errorCode}`,
+      `message="${errorMessage}"`,
+      `binary_send_successes=${socketBinaryDebug.binarySendSuccessCount}`,
+    ]);
+  };
+
+  const recordBinarySendAttempt = (envelope, providerFrame, byteSize) => {
+    const attemptedAtMs = Date.now();
+    const framePayload = envelope?.payload ?? {};
+    const extras = framePayload?.extras ?? {};
+    const attempt = {
+      attemptedAtMs,
+      frameId:
+        typeof framePayload.frameId === "number" && Number.isFinite(framePayload.frameId)
+          ? framePayload.frameId
+          : undefined,
+      previewFrameId:
+        typeof extras.previewFrameId === "number" && Number.isFinite(extras.previewFrameId)
+          ? extras.previewFrameId
+          : undefined,
+      byteSize,
+      leftByteSize: resolveBinaryByteLength(providerFrame?.left?.bytes),
+      rightByteSize: resolveBinaryByteLength(providerFrame?.right?.bytes),
+      bufferedAmount: socket.bufferedAmount ?? 0,
+      oversize:
+        config.maxRecommendedPayloadBytes > 0 &&
+        byteSize > config.maxRecommendedPayloadBytes,
+    };
+    socketBinaryDebug.binarySendAttemptCount += 1;
+    if (socketBinaryDebug.firstBinarySendAttemptAtMs === undefined) {
+      socketBinaryDebug.firstBinarySendAttemptAtMs = attemptedAtMs;
+      socketBinaryDebug.firstBinarySendAttemptFrameId = attempt.frameId;
+      socketBinaryDebug.firstBinarySendAttemptPreviewFrameId = attempt.previewFrameId;
+      socketBinaryDebug.firstBinarySendAttemptBytes = byteSize;
+    }
+    if (socketBinaryDebug.binarySendAttemptCount <= SOCKET_BINARY_DEBUG_SAMPLE_LIMIT) {
+      logSocketBinaryDebug(
+        `binary send attempt #${socketBinaryDebug.binarySendAttemptCount}`,
+        [
+          `after=${resolveConnectionElapsedMs(attemptedAtMs)}ms`,
+          `frame_id=${attempt.frameId ?? "-"}`,
+          `preview_frame_id=${attempt.previewFrameId ?? "-"}`,
+          `bytes=${attempt.byteSize}`,
+          `left_bytes=${attempt.leftByteSize}`,
+          `right_bytes=${attempt.rightByteSize}`,
+          `buffered_amount=${attempt.bufferedAmount}`,
+          `oversize=${attempt.oversize ? "yes" : "no"}`,
+        ],
+      );
+    }
+    return attempt;
+  };
+
+  const recordBinarySendSuccess = (attempt) => {
+    const completedAtMs = Date.now();
+    socketBinaryDebug.binarySendSuccessCount += 1;
+    if (socketBinaryDebug.firstBinarySendSuccessAtMs !== undefined) {
+      return;
+    }
+
+    socketBinaryDebug.firstBinarySendSuccessAtMs = completedAtMs;
+    socketBinaryDebug.firstBinarySendSuccessFrameId = attempt.frameId;
+    socketBinaryDebug.firstBinarySendSuccessPreviewFrameId = attempt.previewFrameId;
+    socketBinaryDebug.firstBinarySendSuccessBytes = attempt.byteSize;
+    logSocketBinaryDebug("first binary send success", [
+      `after=${resolveConnectionElapsedMs(completedAtMs)}ms`,
+      `frame_id=${attempt.frameId ?? "-"}`,
+      `preview_frame_id=${attempt.previewFrameId ?? "-"}`,
+      `bytes=${attempt.byteSize}`,
+      `callback_delay_ms=${Math.max(0, completedAtMs - attempt.attemptedAtMs)}`,
+      `json_send_successes=${socketBinaryDebug.jsonSendSuccessCount}`,
+      `buffered_amount=${socket.bufferedAmount ?? 0}`,
+    ]);
+  };
+
+  const recordBinarySendError = (error, attempt) => {
+    const errorAtMs = Date.now();
+    const errorCode =
+      error && typeof error === "object" && typeof error.code === "string"
+        ? error.code
+        : "-";
+    const errorMessage =
+      error instanceof Error ? truncateSocketDebugText(error.message) : truncateSocketDebugText(String(error));
+    socketBinaryDebug.binarySendErrorCount += 1;
+    if (socketBinaryDebug.firstBinarySendErrorAtMs !== undefined) {
+      return;
+    }
+
+    socketBinaryDebug.firstBinarySendErrorAtMs = errorAtMs;
+    socketBinaryDebug.firstBinarySendErrorFrameId = attempt.frameId;
+    socketBinaryDebug.firstBinarySendErrorPreviewFrameId = attempt.previewFrameId;
+    socketBinaryDebug.firstBinarySendErrorBytes = attempt.byteSize;
+    socketBinaryDebug.firstBinarySendErrorCode = errorCode;
+    socketBinaryDebug.firstBinarySendErrorMessage = errorMessage;
+    logSocketBinaryDebug("first binary send error", [
+      `after=${resolveConnectionElapsedMs(errorAtMs)}ms`,
+      `frame_id=${attempt.frameId ?? "-"}`,
+      `preview_frame_id=${attempt.previewFrameId ?? "-"}`,
+      `bytes=${attempt.byteSize}`,
+      `code=${errorCode}`,
+      `message="${errorMessage}"`,
+      `json_send_successes=${socketBinaryDebug.jsonSendSuccessCount}`,
+      `binary_send_successes=${socketBinaryDebug.binarySendSuccessCount}`,
+      `first_json_success_after=${
+        typeof socketBinaryDebug.firstJsonSendSuccessAtMs === "number"
+          ? `${resolveConnectionElapsedMs(socketBinaryDebug.firstJsonSendSuccessAtMs)}ms`
+          : "-"
+      }`,
+      `last_json_type=${socketBinaryDebug.lastJsonSendSuccessType ?? "-"}`,
+      `last_json_success_after=${
+        typeof socketBinaryDebug.lastJsonSendSuccessAtMs === "number"
+          ? `${resolveConnectionElapsedMs(socketBinaryDebug.lastJsonSendSuccessAtMs)}ms`
+          : "-"
+      }`,
+      `buffered_amount=${socket.bufferedAmount ?? 0}`,
+    ]);
+  };
+
+  const recordSocketCloseDebug = (code, reason) => {
+    const closedAtMs = Date.now();
+    if (socketBinaryDebug.closeObservedAtMs !== undefined) {
+      return;
+    }
+
+    socketBinaryDebug.closeObservedAtMs = closedAtMs;
+    socketBinaryDebug.closeCode =
+      typeof code === "number" && Number.isFinite(code) ? code : undefined;
+    socketBinaryDebug.closeReason = resolveSocketCloseReasonText(reason);
+    logSocketBinaryDebug("socket close", [
+      `after=${resolveConnectionElapsedMs(closedAtMs)}ms`,
+      `code=${socketBinaryDebug.closeCode ?? "-"}`,
+      `reason="${socketBinaryDebug.closeReason}"`,
+      `json_send_successes=${socketBinaryDebug.jsonSendSuccessCount}`,
+      `binary_send_attempts=${socketBinaryDebug.binarySendAttemptCount}`,
+      `binary_send_successes=${socketBinaryDebug.binarySendSuccessCount}`,
+      `binary_send_errors=${socketBinaryDebug.binarySendErrorCount}`,
+      `first_binary_success_after=${
+        typeof socketBinaryDebug.firstBinarySendSuccessAtMs === "number"
+          ? `${resolveConnectionElapsedMs(socketBinaryDebug.firstBinarySendSuccessAtMs)}ms`
+          : "-"
+      }`,
+      `first_binary_error_after=${
+        typeof socketBinaryDebug.firstBinarySendErrorAtMs === "number"
+          ? `${resolveConnectionElapsedMs(socketBinaryDebug.firstBinarySendErrorAtMs)}ms`
+          : "-"
+      }`,
+    ]);
+  };
+
+  const recordSocketErrorDebug = (error) => {
+    const errorAtMs = Date.now();
+    if (socketBinaryDebug.firstSocketErrorAtMs !== undefined) {
+      return;
+    }
+
+    socketBinaryDebug.firstSocketErrorAtMs = errorAtMs;
+    socketBinaryDebug.firstSocketErrorCode =
+      error && typeof error === "object" && typeof error.code === "string"
+        ? error.code
+        : "-";
+    socketBinaryDebug.firstSocketErrorMessage =
+      error instanceof Error ? truncateSocketDebugText(error.message) : truncateSocketDebugText(String(error));
+    logSocketBinaryDebug("socket error", [
+      `after=${resolveConnectionElapsedMs(errorAtMs)}ms`,
+      `code=${socketBinaryDebug.firstSocketErrorCode}`,
+      `message="${socketBinaryDebug.firstSocketErrorMessage}"`,
+      `binary_send_successes=${socketBinaryDebug.binarySendSuccessCount}`,
+      `binary_send_errors=${socketBinaryDebug.binarySendErrorCount}`,
+    ]);
+  };
 
   console.log(`[sender-prototype] client connected from ${remoteLabel}`);
+  logSocketBinaryDebug("socket open", [
+    "after=0ms",
+    `opened_at=${new Date(connectionStartedAtMs).toISOString()}`,
+  ]);
+
+  const releasePreviewOwnership = (reason) => {
+    if (!previewOwnerClaimed) {
+      return;
+    }
+
+    releasePreviewOwnershipForConnection({
+      connectionId,
+      remoteLabel,
+      previewOwnershipState,
+      reason,
+    });
+    previewOwnerClaimed = false;
+  };
+
+  const handleSocketSendFailure = (error, transportLabel) => {
+    console.error(`[sender-prototype] ${transportLabel} for ${remoteLabel}:`, error);
+    if (clientShuttingDown || !isFatalSocketSendError(error)) {
+      return;
+    }
+
+    console.warn(
+      `[sender-prototype] fatal ${transportLabel} for ${remoteLabel}; shutting down connection.`,
+    );
+    void shutdownClientConnection({
+      reason: "socket_send_error",
+      terminateSocket: true,
+    });
+  };
 
   const warnIfPayloadOversize = (byteSize) => {
     if (
@@ -247,16 +720,17 @@ async function handleClientConnection(options) {
       return;
     }
 
+    annotateStereoFrameEnvelopeSendAt(envelope);
     const serializedEnvelope = JSON.stringify(envelope);
     const byteSize = Buffer.byteLength(serializedEnvelope, "utf8");
     warnIfPayloadOversize(byteSize);
     socket.send(serializedEnvelope, (error) => {
       if (error) {
-        console.error(
-          `[sender-prototype] socket send error for ${remoteLabel}:`,
-          error,
-        );
+        recordJsonSendError(error, envelope, byteSize);
+        handleSocketSendFailure(error, "socket send error");
+        return;
       }
+      recordJsonSendSuccess(envelope, byteSize);
     });
   };
 
@@ -265,11 +739,17 @@ async function handleClientConnection(options) {
       return;
     }
 
+    annotateStereoFrameEnvelopeSendAt(envelope);
     const binaryMessage = encodeBinaryStereoFrameMessage({
       envelope,
       leftImageBytes: providerFrame.left.bytes,
       rightImageBytes: providerFrame.right.bytes,
     });
+    const binarySendAttempt = recordBinarySendAttempt(
+      envelope,
+      providerFrame,
+      binaryMessage.byteLength,
+    );
     warnIfPayloadOversize(binaryMessage.byteLength);
     socket.send(
       binaryMessage,
@@ -278,11 +758,11 @@ async function handleClientConnection(options) {
       },
       (error) => {
         if (error) {
-          console.error(
-            `[sender-prototype] binary send error for ${remoteLabel}:`,
-            error,
-          );
+          recordBinarySendError(error, binarySendAttempt);
+          handleSocketSendFailure(error, "binary send error");
+          return;
         }
+        recordBinarySendSuccess(binarySendAttempt);
       },
     );
   };
@@ -296,6 +776,128 @@ async function handleClientConnection(options) {
     clearTimeout(frameTimer);
     frameTimer = undefined;
   };
+
+  const isClientConnectionActive = () => {
+    return !clientShuttingDown && socket.readyState === WebSocket.OPEN;
+  };
+
+  const emitShutdownLog = (error) => {
+    if (shutdownLogEmitted) {
+      return;
+    }
+
+    shutdownLogEmitted = true;
+    if (error) {
+      console.error(`[sender-prototype] socket error for ${remoteLabel}:`, error);
+      return;
+    }
+
+    console.log(`[sender-prototype] client disconnected from ${remoteLabel}`);
+  };
+
+  const stopClientResources = async () => {
+    if (previewRuntimeSession) {
+      if (
+        !shouldStopWarmPreviewSessionForConnection({
+          previewOwnershipState,
+          session: previewRuntimeSession,
+          connectionId,
+        })
+      ) {
+        return;
+      }
+      await stopWarmPreviewSession(previewRuntimeSession);
+      return;
+    }
+    await frameProvider.stop().catch(() => {});
+    await thermalFrameProvider?.stop().catch(() => {});
+    await irIlluminatorController.stop().catch(() => {});
+  };
+
+  const cleanupAfterDisconnectedStartup = async () => {
+    if (isClientConnectionActive()) {
+      return false;
+    }
+
+    clearScheduledFrame();
+    clearInterval(sourceStatusTimer);
+    clearInterval(healthLogTimer);
+    await stopClientResources();
+    return true;
+  };
+
+  const shutdownClientConnection = async (options = {}) => {
+    const {
+      reason = "connection_closed",
+      terminateSocket = false,
+    } = options;
+    if (shutdownPromise) {
+      await shutdownPromise;
+      if (terminateSocket && socket.readyState !== WebSocket.CLOSED) {
+        try {
+          socket.terminate();
+        } catch {}
+      }
+      return;
+    }
+
+    clientShuttingDown = true;
+    clearScheduledFrame();
+    clearInterval(sourceStatusTimer);
+    clearInterval(healthLogTimer);
+    shutdownPromise = (async () => {
+      const preservedWarmSession = preserveWarmPreviewSession({
+        previewOwnershipState,
+        session: previewRuntimeSession,
+        remoteAddress,
+        remoteLabel,
+        reason,
+      });
+      if (preservedWarmSession) {
+        releasePreviewOwnership(reason);
+        return;
+      }
+
+      await stopClientResources();
+      releasePreviewOwnership(reason);
+    })();
+    try {
+      await shutdownPromise;
+    } finally {
+      activeConnectionShutdowns?.delete(shutdownClientConnection);
+    }
+    if (terminateSocket && socket.readyState !== WebSocket.CLOSED) {
+      try {
+        socket.terminate();
+      } catch {}
+    }
+  };
+
+  activeConnectionShutdowns?.add(shutdownClientConnection);
+  if (previewOwnerClaimed) {
+    setPreviewOwnerShutdownConnection({
+      connectionId,
+      previewOwnershipState,
+      shutdownConnection: shutdownClientConnection,
+    });
+  }
+
+  socket.on("close", async (code, reason) => {
+    recordSocketCloseDebug(code, reason);
+    await shutdownClientConnection({
+      reason: "connection_closed",
+    });
+    emitShutdownLog();
+  });
+
+  socket.on("error", async (error) => {
+    recordSocketErrorDebug(error);
+    await shutdownClientConnection({
+      reason: "socket_error",
+      terminateSocket: true,
+    });
+    emitShutdownLog(error);
+  });
 
   const sendSourceStatus = (overrides = {}, timestampMs = Date.now()) => {
     if (
@@ -402,12 +1004,48 @@ async function handleClientConnection(options) {
   };
 
   const sendStereoFrame = async () => {
+    if (!isClientConnectionActive()) {
+      return undefined;
+    }
+
     try {
       const providerFrame = await frameProvider.getNextStereoFrame();
+      if (!isClientConnectionActive()) {
+        return undefined;
+      }
       const thermalFrame = await captureThermalFrameSafely({
         thermalFrameProvider,
         remoteLabel,
       });
+      if (!isClientConnectionActive()) {
+        return undefined;
+      }
+      const senderFrameReadyAtMs = Date.now();
+      senderObservedSendFps = updateObservedFpsEstimate({
+        previousEstimate: senderObservedSendFps,
+        previousTimestampMs: lastSenderFrameReadyAtMs,
+        currentTimestampMs: senderFrameReadyAtMs,
+      });
+      lastSenderFrameReadyAtMs = senderFrameReadyAtMs;
+      const previewFrameId =
+        typeof providerFrame?.extras?.previewFrameId === "number" &&
+        Number.isFinite(providerFrame.extras.previewFrameId)
+          ? providerFrame.extras.previewFrameId
+          : undefined;
+      const previewFrameIdDeltaFromPreviousSend =
+        typeof previewFrameId === "number" &&
+        typeof lastPreviewFrameIdSent === "number" &&
+        Number.isFinite(lastPreviewFrameIdSent)
+          ? previewFrameId - lastPreviewFrameIdSent
+          : undefined;
+      const previewFrameGapFromPreviousSend =
+        typeof previewFrameIdDeltaFromPreviousSend === "number" &&
+        Number.isFinite(previewFrameIdDeltaFromPreviousSend)
+          ? Math.max(0, previewFrameIdDeltaFromPreviousSend - 1)
+          : undefined;
+      if (typeof previewFrameId === "number") {
+        lastPreviewFrameIdSent = previewFrameId;
+      }
       frameId += 1;
       sendSourceStatus(
         {
@@ -416,6 +1054,7 @@ async function handleClientConnection(options) {
         },
         providerFrame.timestampMs,
       );
+      const senderEnvelopeBuiltAtMs = Date.now();
       const stereoFrameEnvelope = buildStereoFrameEnvelope(
         createStereoFramePayload({
           config,
@@ -423,6 +1062,13 @@ async function handleClientConnection(options) {
           providerFrame,
           thermalFrame,
           thermalStatus: thermalFrameProvider?.getStatus(),
+          additionalExtras: {
+            senderFrameReadyAtMs,
+            senderEnvelopeBuiltAtMs,
+            senderObservedSendFps,
+            previewFrameIdDeltaFromPreviousSend,
+            previewFrameGapFromPreviousSend,
+          },
         }),
         {
           timestampMs: providerFrame.timestampMs,
@@ -437,6 +1083,9 @@ async function handleClientConnection(options) {
       return providerFrame;
     } catch (error) {
       clearScheduledFrame();
+      if (clientShuttingDown) {
+        return undefined;
+      }
       console.error(
         `[sender-prototype] frame provider error for ${remoteLabel}:`,
         error,
@@ -447,15 +1096,27 @@ async function handleClientConnection(options) {
   };
 
   const scheduleNextFrame = (delayMs) => {
+    if (!isClientConnectionActive()) {
+      return;
+    }
+
     clearScheduledFrame();
     frameTimer = setTimeout(() => {
+      frameTimer = undefined;
+      if (!isClientConnectionActive()) {
+        return;
+      }
       void sendStereoFrameLoop();
     }, Math.max(0, Math.round(delayMs)));
   };
 
   const sendStereoFrameLoop = async () => {
+    if (!isClientConnectionActive()) {
+      return;
+    }
+
     const providerFrame = await sendStereoFrame();
-    if (!providerFrame) {
+    if (!providerFrame || !isClientConnectionActive()) {
       return;
     }
 
@@ -755,17 +1416,42 @@ async function handleClientConnection(options) {
   });
 
   try {
-    await frameProvider.start();
-    await thermalFrameProvider?.start();
-    await irIlluminatorController.start();
-    await applyConfiguredOperatorSettings({
-      config,
-      thermalFrameProvider,
-      irIlluminatorController,
-    });
+    if (!previewRuntimeSession?.reusableAfterStartup) {
+      if (previewRuntimeSession) {
+        await ensureWarmPreviewSessionReady({
+          config,
+          previewOwnershipState,
+          session: previewRuntimeSession,
+        });
+      } else {
+        await frameProvider.start();
+        if (await cleanupAfterDisconnectedStartup()) {
+          return;
+        }
+        await thermalFrameProvider?.start();
+        if (await cleanupAfterDisconnectedStartup()) {
+          return;
+        }
+        await irIlluminatorController.start();
+        if (await cleanupAfterDisconnectedStartup()) {
+          return;
+        }
+        await applyConfiguredOperatorSettings({
+          config,
+          thermalFrameProvider,
+          irIlluminatorController,
+        });
+      }
+      if (await cleanupAfterDisconnectedStartup()) {
+        return;
+      }
+    }
     const providerStatus = frameProvider.getStatus();
+    recordProviderReadyDebug(providerStatus);
     console.log(
-      `[sender-prototype] provider ready for ${remoteLabel}: ${providerStatus.providerDisplayName}`,
+      `[sender-prototype] provider ready for ${remoteLabel}: ${providerStatus.providerDisplayName}${
+        reusedWarmPreviewSession ? " (warm session reused)" : ""
+      }`,
     );
     sourceStatusTimer = setInterval(() => {
       sendSourceStatus({}, Date.now());
@@ -797,6 +1483,7 @@ async function handleClientConnection(options) {
       );
     }
   } catch (error) {
+    releasePreviewOwnership("startup_failed");
     console.error(
       `[sender-prototype] provider startup error for ${remoteLabel}:`,
       error,
@@ -807,30 +1494,24 @@ async function handleClientConnection(options) {
     });
     sendProviderError(error, "Frame provider failed to start: ");
   }
-
-  socket.on("close", async () => {
-    clearScheduledFrame();
-    clearInterval(sourceStatusTimer);
-    clearInterval(healthLogTimer);
-    await frameProvider.stop().catch(() => {});
-    await thermalFrameProvider?.stop().catch(() => {});
-    await irIlluminatorController.stop().catch(() => {});
-    console.log(`[sender-prototype] client disconnected from ${remoteLabel}`);
-  });
-
-  socket.on("error", async (error) => {
-    clearScheduledFrame();
-    clearInterval(sourceStatusTimer);
-    clearInterval(healthLogTimer);
-    await frameProvider.stop().catch(() => {});
-    await thermalFrameProvider?.stop().catch(() => {});
-    await irIlluminatorController.stop().catch(() => {});
-    console.error(`[sender-prototype] socket error for ${remoteLabel}:`, error);
-  });
 }
 
 function createStereoFramePayload(options) {
-  const { config, frameId, providerFrame, thermalFrame, thermalStatus } = options;
+  const {
+    config,
+    frameId,
+    providerFrame,
+    thermalFrame,
+    thermalStatus,
+    additionalExtras,
+  } = options;
+  const mergedExtras = {
+    fpsTarget: Number(config.fps.toFixed(2)),
+    imageMode: config.imageMode,
+    providerType: providerFrame.providerType,
+    ...sanitizePrimitiveMetadataRecord(providerFrame.extras),
+    ...sanitizePrimitiveMetadataRecord(additionalExtras),
+  };
 
   return {
     frameId,
@@ -844,12 +1525,8 @@ function createStereoFramePayload(options) {
       `provider:${providerFrame.providerType}`,
       ...(providerFrame.tags ?? []),
     ],
-    extras: {
-      fpsTarget: Number(config.fps.toFixed(2)),
-      imageMode: config.imageMode,
-      providerType: providerFrame.providerType,
-      ...sanitizePrimitiveMetadataRecord(providerFrame.extras),
-    },
+    ...createExplicitStereoFrameTimingFields(mergedExtras),
+    extras: mergedExtras,
     overlay: {
       label:
         providerFrame.overlayLabel ??
@@ -889,6 +1566,578 @@ function createStereoFramePayload(options) {
       config.imageMode,
     ),
   };
+}
+
+function annotateStereoFrameEnvelopeSendAt(envelope) {
+  if (!envelope || envelope.messageType !== "stereo_frame") {
+    return envelope;
+  }
+
+  const payload = envelope.payload;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return envelope;
+  }
+
+  const existingExtras =
+    payload.extras && typeof payload.extras === "object" && !Array.isArray(payload.extras)
+      ? payload.extras
+      : {};
+  const senderSocketSendAtMs = Date.now();
+  payload.senderSocketSendAtMs = senderSocketSendAtMs;
+  payload.extras = {
+    ...existingExtras,
+    senderSocketSendAtMs,
+  };
+  return envelope;
+}
+
+function createPreviewOwnershipState() {
+  return {
+    nextConnectionId: 1,
+    ownerConnectionId: undefined,
+    ownerRemoteAddress: undefined,
+    ownerRemoteLabel: undefined,
+    ownerShutdownConnection: undefined,
+    preservedWarmPreviewSession: undefined,
+  };
+}
+
+function shouldManageWarmPreviewSession(options) {
+  const { config, previewOwnerClaimed } = options;
+  return (
+    previewOwnerClaimed === true &&
+    config.provider === "camera" &&
+    config.captureBackend === "jetson" &&
+    config.jetsonPreviewEnabled === true
+  );
+}
+
+function createWarmPreviewSession(options) {
+  const { config, connectionId, remoteAddress, remoteLabel } = options;
+  return {
+    connectionId,
+    remoteAddress,
+    remoteLabel,
+    frameProvider: createFrameProvider(config),
+    thermalFrameProvider: createThermalFrameProvider(config),
+    irIlluminatorController: createIrIlluminatorController(config),
+    reusableAfterStartup: false,
+    startupState: "idle",
+    startupPromise: undefined,
+    preserveTimer: undefined,
+    preservedUntilMs: undefined,
+    stopPromise: undefined,
+  };
+}
+
+function clearWarmPreviewSessionTimer(session) {
+  if (!session?.preserveTimer) {
+    return;
+  }
+
+  clearTimeout(session.preserveTimer);
+  session.preserveTimer = undefined;
+  session.preservedUntilMs = undefined;
+}
+
+async function stopWarmPreviewSession(session) {
+  if (!session) {
+    return;
+  }
+
+  session.connectionId = undefined;
+  clearWarmPreviewSessionTimer(session);
+  if (session.stopPromise) {
+    await session.stopPromise;
+    return;
+  }
+
+  session.stopPromise = (async () => {
+    await session.frameProvider.stop().catch(() => {});
+    await session.thermalFrameProvider?.stop().catch(() => {});
+    await session.irIlluminatorController.stop().catch(() => {});
+  })();
+  await session.stopPromise;
+}
+
+function preserveWarmPreviewSession(options) {
+  const { previewOwnershipState, session, remoteAddress, remoteLabel, reason } = options;
+  if (
+    !previewOwnershipState ||
+    !session ||
+    !canPreserveWarmPreviewSession(session) ||
+    typeof remoteAddress !== "string" ||
+    remoteAddress.length === 0 ||
+    isLoopbackRemoteAddress(remoteAddress)
+  ) {
+    return false;
+  }
+
+  const existingPreservedSession = previewOwnershipState.preservedWarmPreviewSession;
+  if (existingPreservedSession && existingPreservedSession !== session) {
+    void disposePreservedWarmPreviewSession({
+      previewOwnershipState,
+      reason: "replaced_by_new_warm_session",
+      replacementRemoteLabel: remoteLabel,
+    }).catch((error) => {
+      console.error("[sender-prototype] preserved warm session disposal error:", error);
+    });
+  }
+
+  clearWarmPreviewSessionTimer(session);
+  session.connectionId = undefined;
+  session.remoteAddress = remoteAddress;
+  session.remoteLabel = remoteLabel;
+  session.preservedUntilMs = Date.now() + SAME_REMOTE_PREVIEW_SESSION_PRESERVE_MS;
+  session.preserveTimer = setTimeout(() => {
+    if (previewOwnershipState.preservedWarmPreviewSession !== session) {
+      return;
+    }
+
+    previewOwnershipState.preservedWarmPreviewSession = undefined;
+    console.log(
+      `[sender-prototype] preview warm session expired for ${session.remoteLabel}; stopping preserved preview resources.`,
+    );
+    void stopWarmPreviewSession(session).catch((error) => {
+      console.error(
+        `[sender-prototype] preserved warm session stop failed for ${session.remoteLabel}:`,
+        error,
+      );
+    });
+  }, SAME_REMOTE_PREVIEW_SESSION_PRESERVE_MS);
+  session.preserveTimer.unref?.();
+  previewOwnershipState.preservedWarmPreviewSession = session;
+  console.log(
+    `[sender-prototype] preview warm session preserved for ${remoteLabel} after ${
+      reason ?? "disconnect"
+    }; waiting up to ${SAME_REMOTE_PREVIEW_SESSION_PRESERVE_MS}ms for same-remote reconnect.`,
+  );
+  return true;
+}
+
+function takePreservedWarmPreviewSession(options) {
+  const { previewOwnershipState, connectionId, remoteAddress, remoteLabel } = options;
+  const session = previewOwnershipState?.preservedWarmPreviewSession;
+  if (
+    !session ||
+    session.stopPromise ||
+    session.remoteAddress !== remoteAddress ||
+    isLoopbackRemoteAddress(remoteAddress)
+  ) {
+    return undefined;
+  }
+
+  previewOwnershipState.preservedWarmPreviewSession = undefined;
+  clearWarmPreviewSessionTimer(session);
+  session.connectionId = connectionId;
+  session.remoteAddress = remoteAddress;
+  session.remoteLabel = remoteLabel;
+  console.log(`[sender-prototype] preview warm session reused by ${remoteLabel}.`);
+  return session;
+}
+
+async function disposePreservedWarmPreviewSession(options) {
+  const { previewOwnershipState, reason, replacementRemoteLabel } = options;
+  const session = previewOwnershipState?.preservedWarmPreviewSession;
+  if (!session) {
+    return false;
+  }
+
+  previewOwnershipState.preservedWarmPreviewSession = undefined;
+  clearWarmPreviewSessionTimer(session);
+  console.log(
+    `[sender-prototype] preview warm session released from ${session.remoteLabel}${
+      reason ? ` (${reason})` : ""
+    }${
+      replacementRemoteLabel ? ` before serving ${replacementRemoteLabel}` : ""
+    }.`,
+  );
+  await stopWarmPreviewSession(session);
+  return true;
+}
+
+function setPreviewOwnerShutdownConnection(options) {
+  const { connectionId, previewOwnershipState, shutdownConnection } = options;
+  if (
+    !previewOwnershipState ||
+    previewOwnershipState.ownerConnectionId !== connectionId
+  ) {
+    return;
+  }
+
+  previewOwnershipState.ownerShutdownConnection = shutdownConnection;
+}
+
+function canPreserveWarmPreviewSession(session) {
+  return session?.reusableAfterStartup || isWarmPreviewSessionStartupInFlight(session);
+}
+
+function isWarmPreviewSessionStartupInFlight(session) {
+  return session?.startupState === "idle" || session?.startupState === "starting";
+}
+
+function shouldKeepWarmPreviewSessionStartupAlive(options) {
+  const { previewOwnershipState, session } = options;
+  return Boolean(
+    session &&
+      !session.stopPromise &&
+      (
+        session.connectionId !== undefined ||
+        previewOwnershipState?.preservedWarmPreviewSession === session
+      ),
+  );
+}
+
+function shouldStopWarmPreviewSessionForConnection(options) {
+  const { previewOwnershipState, session, connectionId } = options;
+  if (!session) {
+    return false;
+  }
+  if (previewOwnershipState?.preservedWarmPreviewSession === session) {
+    return false;
+  }
+  if (
+    session.connectionId !== undefined &&
+    session.connectionId !== connectionId
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function ensureWarmPreviewSessionReady(options) {
+  const { config, previewOwnershipState, session } = options;
+  if (!session || session.reusableAfterStartup) {
+    return;
+  }
+
+  if (!session.startupPromise) {
+    session.startupState = "starting";
+    session.startupPromise = (async () => {
+      try {
+        await session.frameProvider.start();
+        if (
+          !shouldKeepWarmPreviewSessionStartupAlive({
+            previewOwnershipState,
+            session,
+          })
+        ) {
+          await stopWarmPreviewSession(session);
+          return;
+        }
+
+        await session.thermalFrameProvider?.start();
+        if (
+          !shouldKeepWarmPreviewSessionStartupAlive({
+            previewOwnershipState,
+            session,
+          })
+        ) {
+          await stopWarmPreviewSession(session);
+          return;
+        }
+
+        await session.irIlluminatorController.start();
+        if (
+          !shouldKeepWarmPreviewSessionStartupAlive({
+            previewOwnershipState,
+            session,
+          })
+        ) {
+          await stopWarmPreviewSession(session);
+          return;
+        }
+
+        await applyConfiguredOperatorSettings({
+          config,
+          thermalFrameProvider: session.thermalFrameProvider,
+          irIlluminatorController: session.irIlluminatorController,
+        });
+        if (
+          !shouldKeepWarmPreviewSessionStartupAlive({
+            previewOwnershipState,
+            session,
+          })
+        ) {
+          await stopWarmPreviewSession(session);
+          return;
+        }
+
+        session.reusableAfterStartup = true;
+        session.startupState = "ready";
+      } catch (error) {
+        session.startupState = "failed";
+        if (previewOwnershipState?.preservedWarmPreviewSession === session) {
+          previewOwnershipState.preservedWarmPreviewSession = undefined;
+          clearWarmPreviewSessionTimer(session);
+        }
+        await stopWarmPreviewSession(session).catch(() => {});
+        throw error;
+      } finally {
+        session.startupPromise = undefined;
+      }
+    })();
+  }
+
+  await session.startupPromise;
+}
+
+async function resolvePreviewAccessForConnection(options) {
+  const {
+    config,
+    connectionId,
+    remoteAddress,
+    remoteLabel,
+    previewOwnershipState,
+  } = options;
+  if (
+    config.provider !== "camera" ||
+    config.captureBackend !== "jetson" ||
+    !config.jetsonPreviewEnabled
+  ) {
+    return {
+      connectionConfig: config,
+      previewOwnerClaimed: false,
+    };
+  }
+
+  if (isLoopbackRemoteAddress(remoteAddress)) {
+    console.log(
+      `[sender-prototype] preview denied for ${remoteLabel}: loopback clients run control-plane only so a remote XR client can claim preview ownership.`,
+    );
+    return {
+      connectionConfig: {
+        ...config,
+        jetsonPreviewEnabled: false,
+      },
+      previewOwnerClaimed: false,
+    };
+  }
+
+  if (previewOwnershipState?.ownerConnectionId !== undefined) {
+    if (
+      shouldWaitForSameRemotePreviewHandoff({
+        remoteAddress,
+        previewOwnershipState,
+      })
+    ) {
+      const ownerRemoteLabel = previewOwnershipState.ownerRemoteLabel ?? "unknown";
+      console.log(
+        `[sender-prototype] preview handoff pending for ${remoteLabel}: waiting up to ${SAME_REMOTE_PREVIEW_HANDOFF_WAIT_MS}ms for ${ownerRemoteLabel} to release after same-remote reconnect.`,
+      );
+      requestPreviewOwnershipTakeover({
+        previewOwnershipState,
+        remoteLabel,
+      });
+      const ownershipReleased = await waitForPreviewOwnershipAvailability({
+        previewOwnershipState,
+        timeoutMs: SAME_REMOTE_PREVIEW_HANDOFF_WAIT_MS,
+      });
+      if (!ownershipReleased) {
+        const rejectionReasonText =
+          `same-remote preview handoff timed out waiting for ${ownerRemoteLabel} to release`;
+        console.log(
+          `[sender-prototype] preview handoff failed for ${remoteLabel}: ${rejectionReasonText}; reconnect rejected.`,
+        );
+        return {
+          connectionConfig: config,
+          previewOwnerClaimed: false,
+          rejectConnection: true,
+          rejectionReasonText,
+        };
+      }
+    }
+  }
+
+  let reusedPreviewRuntimeSession;
+  if (previewOwnershipState?.ownerConnectionId === undefined) {
+    reusedPreviewRuntimeSession = takePreservedWarmPreviewSession({
+      previewOwnershipState,
+      connectionId,
+      remoteAddress,
+      remoteLabel,
+    });
+    if (
+      !reusedPreviewRuntimeSession &&
+      previewOwnershipState?.preservedWarmPreviewSession
+    ) {
+      await disposePreservedWarmPreviewSession({
+        previewOwnershipState,
+        reason: "replaced_by_different_remote_connect",
+        replacementRemoteLabel: remoteLabel,
+      });
+    }
+  }
+
+  if (previewOwnershipState?.ownerConnectionId !== undefined) {
+    console.log(
+      `[sender-prototype] preview denied for ${remoteLabel}: preview owner already active (${previewOwnershipState.ownerRemoteLabel ?? "unknown"}); running control-plane only.`,
+    );
+    return {
+      connectionConfig: {
+        ...config,
+        jetsonPreviewEnabled: false,
+      },
+      previewOwnerClaimed: false,
+    };
+  }
+
+  if (previewOwnershipState) {
+    previewOwnershipState.ownerConnectionId = connectionId;
+    previewOwnershipState.ownerRemoteAddress = remoteAddress;
+    previewOwnershipState.ownerRemoteLabel = remoteLabel;
+  }
+  console.log(`[sender-prototype] preview ownership assigned to ${remoteLabel}.`);
+  return {
+    connectionConfig: config,
+    previewOwnerClaimed: true,
+    reusedPreviewRuntimeSession,
+  };
+}
+
+function releasePreviewOwnershipForConnection(options) {
+  const { connectionId, remoteLabel, previewOwnershipState, reason } = options;
+  if (
+    !previewOwnershipState ||
+    previewOwnershipState.ownerConnectionId !== connectionId
+  ) {
+    return;
+  }
+
+  const ownerRemoteLabel = previewOwnershipState.ownerRemoteLabel ?? remoteLabel;
+  previewOwnershipState.ownerConnectionId = undefined;
+  previewOwnershipState.ownerRemoteAddress = undefined;
+  previewOwnershipState.ownerRemoteLabel = undefined;
+  previewOwnershipState.ownerShutdownConnection = undefined;
+  console.log(
+    `[sender-prototype] preview ownership released from ${ownerRemoteLabel}${reason ? ` (${reason})` : ""}.`,
+  );
+}
+
+function requestPreviewOwnershipTakeover(options) {
+  const { previewOwnershipState, remoteLabel } = options;
+  if (
+    !previewOwnershipState ||
+    previewOwnershipState.ownerConnectionId === undefined
+  ) {
+    return false;
+  }
+
+  const ownerRemoteLabel = previewOwnershipState.ownerRemoteLabel ?? "unknown";
+  const shutdownConnection = previewOwnershipState.ownerShutdownConnection;
+  if (typeof shutdownConnection !== "function") {
+    return false;
+  }
+
+  console.log(
+    `[sender-prototype] preview takeover requested by ${remoteLabel}: shutting down ${ownerRemoteLabel}.`,
+  );
+  void Promise.resolve(
+    shutdownConnection({
+      reason: "replaced_by_same_remote_reconnect",
+      terminateSocket: true,
+    }),
+  ).catch((error) => {
+    console.error(
+      `[sender-prototype] preview takeover shutdown error for ${ownerRemoteLabel}:`,
+      error,
+    );
+  });
+  return true;
+}
+
+function shouldWaitForSameRemotePreviewHandoff(options) {
+  const { remoteAddress, previewOwnershipState } = options;
+  if (
+    typeof remoteAddress !== "string" ||
+    remoteAddress.length === 0 ||
+    !previewOwnershipState
+  ) {
+    return false;
+  }
+
+  return (
+    previewOwnershipState.ownerConnectionId !== undefined &&
+    previewOwnershipState.ownerRemoteAddress === remoteAddress &&
+    !isLoopbackRemoteAddress(remoteAddress)
+  );
+}
+
+async function waitForPreviewOwnershipAvailability(options) {
+  const { previewOwnershipState, timeoutMs } = options;
+  const deadlineMs = Date.now() + Math.max(0, timeoutMs);
+  while (
+    previewOwnershipState?.ownerConnectionId !== undefined &&
+    Date.now() < deadlineMs
+  ) {
+    await delayMs(PREVIEW_OWNERSHIP_RECHECK_INTERVAL_MS);
+  }
+  return previewOwnershipState?.ownerConnectionId === undefined;
+}
+
+function delayMs(timeoutMs) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs);
+    timer.unref?.();
+  });
+}
+
+function isFatalSocketSendError(error) {
+  const errorCode =
+    error &&
+    typeof error === "object" &&
+    typeof error.code === "string"
+      ? error.code
+      : undefined;
+  const errorMessage = error instanceof Error ? error.message : String(error ?? "");
+  return (
+    errorCode === "EPIPE" ||
+    errorCode === "ECONNRESET" ||
+    errorMessage.includes("EPIPE") ||
+    errorMessage.includes("ECONNRESET")
+  );
+}
+
+function resolveClientRemoteAddress(request) {
+  const forwardedAddress = extractForwardedClientAddress(
+    request?.headers?.["x-forwarded-for"],
+  );
+  if (forwardedAddress) {
+    return forwardedAddress;
+  }
+
+  return request?.socket?.remoteAddress ?? "unknown";
+}
+
+function extractForwardedClientAddress(forwardedHeader) {
+  if (typeof forwardedHeader === "string") {
+    return forwardedHeader
+      .split(",")
+      .map((value) => value.trim())
+      .find((value) => value.length > 0);
+  }
+
+  if (Array.isArray(forwardedHeader)) {
+    return forwardedHeader
+      .flatMap((entry) => entry.split(","))
+      .map((value) => value.trim())
+      .find((value) => value.length > 0);
+  }
+
+  return undefined;
+}
+
+function isLoopbackRemoteAddress(remoteAddress) {
+  if (typeof remoteAddress !== "string") {
+    return false;
+  }
+
+  const normalizedAddress = remoteAddress.trim().toLowerCase();
+  return (
+    normalizedAddress === "127.0.0.1" ||
+    normalizedAddress === "::1" ||
+    normalizedAddress === "::ffff:127.0.0.1"
+  );
 }
 
 async function captureThermalFrameSafely(options) {
@@ -1117,6 +2366,8 @@ function createSourceStatusThermalTelemetry(thermalProviderStatus) {
     currentOverlayMode: thermalProviderStatus.currentOverlayMode,
     lastThermalFrameId: thermalProviderStatus.lastFrameId,
     lastThermalTimestamp: thermalProviderStatus.lastTimestampMs,
+    hotspotCount: thermalProviderStatus.hotspotCount,
+    paletteHint: thermalProviderStatus.paletteHint,
   };
 }
 
@@ -1177,6 +2428,65 @@ function sanitizePrimitiveMetadataRecord(record) {
   }
 
   return sanitized;
+}
+
+function createExplicitStereoFrameTimingFields(extras) {
+  if (!extras || typeof extras !== "object") {
+    return {};
+  }
+
+  const capturePtsMs = resolveFiniteNumberMetadata(
+    extras.capturePtsMs,
+    extras.previewCapturePtsMs,
+  );
+  const previewReceivedMs = resolveFiniteNumberMetadata(extras.previewReceivedMs);
+
+  return {
+    ...(capturePtsMs === undefined ? {} : { capturePtsMs }),
+    ...(previewReceivedMs === undefined ? {} : { previewReceivedMs }),
+  };
+}
+
+function resolveFiniteNumberMetadata(...values) {
+  for (const value of values) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return value;
+    }
+  }
+
+  return undefined;
+}
+
+function updateObservedFpsEstimate(options) {
+  const { previousEstimate, previousTimestampMs, currentTimestampMs } = options;
+  if (
+    typeof previousTimestampMs !== "number" ||
+    !Number.isFinite(previousTimestampMs) ||
+    typeof currentTimestampMs !== "number" ||
+    !Number.isFinite(currentTimestampMs)
+  ) {
+    return previousEstimate;
+  }
+
+  const intervalMs = currentTimestampMs - previousTimestampMs;
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+    return previousEstimate;
+  }
+
+  const instantFps = 1000 / intervalMs;
+  if (
+    typeof previousEstimate !== "number" ||
+    !Number.isFinite(previousEstimate) ||
+    previousEstimate <= 0
+  ) {
+    return roundToTwoDecimals(instantFps);
+  }
+
+  return roundToTwoDecimals((previousEstimate * 0.8) + (instantFps * 0.2));
+}
+
+function roundToTwoDecimals(value) {
+  return Math.round(value * 100) / 100;
 }
 
 function describeStereoFormatNote(config, providerStatus) {
@@ -1548,6 +2858,14 @@ function resolveNextStereoFrameDelayMs(config, providerFrame) {
 
   if (typeof replayDelayMs === "number" && Number.isFinite(replayDelayMs)) {
     return Math.max(0, replayDelayMs);
+  }
+
+  if (
+    config.provider === "camera" &&
+    config.captureBackend === "jetson" &&
+    config.jetsonPreviewEnabled
+  ) {
+    return 0;
   }
 
   return Math.max(1, Math.round(1000 / config.fps));
