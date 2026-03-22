@@ -54,14 +54,31 @@ data class BitmapReuseStats(
         }
 }
 
+data class ThermalHotspotAnnotation(
+    val id: String,
+    val normalizedX: Float,
+    val normalizedY: Float,
+    val normalizedRadius: Float? = null,
+    val normalizedBoxWidth: Float? = null,
+    val normalizedBoxHeight: Float? = null,
+    val label: String? = null,
+    val temperatureC: Float? = null,
+    val intensityNormalized: Float? = null,
+)
+
 data class DecodedJetsonStereoFrame(
     val frameId: Long,
     val timestampMs: Long?,
+    val capturePtsMs: Long?,
+    val previewReceivedMs: Long?,
+    val senderSocketSendAtMs: Long?,
+    val androidReceiveWallClockMs: Long?,
     val leftBitmap: Bitmap,
     val rightBitmap: Bitmap,
     val messageSizeBytes: Int,
     val receivedAtElapsedNanos: Long,
     val bitmapReuseStats: BitmapReuseStats = BitmapReuseStats(),
+    val thermalHotspots: List<ThermalHotspotAnnotation> = emptyList(),
     val layoutHint: StereoFrameLayoutHint = StereoFrameLayoutHint.DualEyeBitmaps,
 )
 
@@ -98,6 +115,10 @@ data class StereoEyeFramePresentedEvent(
 data class StereoRenderableFrame(
     val frameId: Long? = null,
     val timestampMs: Long? = null,
+    val capturePtsMs: Long? = null,
+    val previewReceivedMs: Long? = null,
+    val senderSocketSendAtMs: Long? = null,
+    val androidReceiveWallClockMs: Long? = null,
     val leftBitmap: Bitmap? = null,
     val rightBitmap: Bitmap? = null,
     val messageSizeBytes: Int? = null,
@@ -116,6 +137,7 @@ data class StereoRenderableFrame(
     val frameStatePublishedAtElapsedNanos: Long? = null,
     val preDecodeQueueWaitNanos: Long? = null,
     val decodeIdleGapNanos: Long? = null,
+    val thermalHotspots: List<ThermalHotspotAnnotation> = emptyList(),
     val layoutHint: StereoFrameLayoutHint = StereoFrameLayoutHint.DualEyeBitmaps,
 ) {
     val hasLiveFrame: Boolean

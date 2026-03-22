@@ -5,12 +5,13 @@ import android.util.Base64
 import org.json.JSONObject
 
 class JetsonJsonStereoFrameDecoder {
-    private val leftEyeBuffers = ReusableBitmapBuffers()
-    private val rightEyeBuffers = ReusableBitmapBuffers()
+    private val leftEyeBuffers = ReusableBitmapBuffers(reuseEnabled = false)
+    private val rightEyeBuffers = ReusableBitmapBuffers(reuseEnabled = false)
 
     fun decode(
         messageText: String,
         receivedAtElapsedNanos: Long,
+        androidReceiveWallClockMs: Long,
     ): DecodedJetsonStereoFrame {
         val envelope = JSONObject(messageText)
         require(envelope.optString("messageType") == "stereo_frame") {
@@ -18,10 +19,13 @@ class JetsonJsonStereoFrameDecoder {
         }
 
         val payload = envelope.getJSONObject("payload")
+        maybeLogStereoFramePayloadShape(payload)
+        val extras = payload.optJSONObject("extras")
         val frameId = payload.optLong("frameId", -1L)
         require(frameId >= 0L) { "JSON stereo frame payload.frameId is required." }
         val leftBytes = decodeImageBytes(payload.getJSONObject("left"))
         val rightBytes = decodeImageBytes(payload.getJSONObject("right"))
+        val thermalHotspots = parseThermalHotspots(payload)
         val leftBitmap = leftEyeBuffers.decode(leftBytes, 0, leftBytes.size)
         val rightBitmap = rightEyeBuffers.decode(rightBytes, 0, rightBytes.size)
         val leftStats = leftEyeBuffers.snapshot()
@@ -30,6 +34,10 @@ class JetsonJsonStereoFrameDecoder {
         return DecodedJetsonStereoFrame(
             frameId = frameId,
             timestampMs = payload.optLongOrNull("timestampMs"),
+            capturePtsMs = payload.optLongOrNull("capturePtsMs") ?: extras?.optLongOrNull("capturePtsMs"),
+            previewReceivedMs = payload.optLongOrNull("previewReceivedMs") ?: extras?.optLongOrNull("previewReceivedMs"),
+            senderSocketSendAtMs = payload.optLongOrNull("senderSocketSendAtMs") ?: extras?.optLongOrNull("senderSocketSendAtMs"),
+            androidReceiveWallClockMs = androidReceiveWallClockMs,
             leftBitmap = leftBitmap.bitmap,
             rightBitmap = rightBitmap.bitmap,
             messageSizeBytes = messageText.toByteArray().size,
@@ -40,6 +48,7 @@ class JetsonJsonStereoFrameDecoder {
                 reuseHitCount = leftStats.reuseHitCount + rightStats.reuseHitCount,
                 reuseFallbackCount = leftStats.reuseFallbackCount + rightStats.reuseFallbackCount,
             ),
+            thermalHotspots = thermalHotspots,
         )
     }
 

@@ -9,12 +9,13 @@ private const val BINARY_MESSAGE_TYPE = 1
 private const val FIXED_HEADER_SIZE = 20
 
 class JetsonBinaryFrameDecoder {
-    private val leftEyeBuffers = ReusableBitmapBuffers()
-    private val rightEyeBuffers = ReusableBitmapBuffers()
+    private val leftEyeBuffers = ReusableBitmapBuffers(reuseEnabled = false)
+    private val rightEyeBuffers = ReusableBitmapBuffers(reuseEnabled = false)
 
     fun decode(
         messageBytes: ByteArray,
         receivedAtElapsedNanos: Long,
+        androidReceiveWallClockMs: Long,
     ): DecodedJetsonStereoFrame {
         require(messageBytes.size >= FIXED_HEADER_SIZE) {
             "Binary stereo frame must be at least $FIXED_HEADER_SIZE bytes."
@@ -54,10 +55,16 @@ class JetsonBinaryFrameDecoder {
         }
 
         val payload = envelope.getJSONObject("payload")
+        maybeLogStereoFramePayloadShape(payload)
         val frameId = payload.optLong("frameId", -1L)
         require(frameId >= 0L) { "Binary stereo frame payload.frameId is required." }
 
+        val extras = payload.optJSONObject("extras")
         val timestampMs = payload.optLongOrNull("timestampMs")
+        val capturePtsMs = payload.optLongOrNull("capturePtsMs") ?: extras?.optLongOrNull("capturePtsMs")
+        val previewReceivedMs = payload.optLongOrNull("previewReceivedMs") ?: extras?.optLongOrNull("previewReceivedMs")
+        val senderSocketSendAtMs = payload.optLongOrNull("senderSocketSendAtMs") ?: extras?.optLongOrNull("senderSocketSendAtMs")
+        val thermalHotspots = parseThermalHotspots(payload)
         val leftBitmap = leftEyeBuffers.decode(messageBytes, leftStart, leftEnd - leftStart)
         val rightBitmap = rightEyeBuffers.decode(messageBytes, rightStart, rightEnd - rightStart)
         val leftStats = leftEyeBuffers.snapshot()
@@ -66,6 +73,10 @@ class JetsonBinaryFrameDecoder {
         return DecodedJetsonStereoFrame(
             frameId = frameId,
             timestampMs = timestampMs,
+            capturePtsMs = capturePtsMs,
+            previewReceivedMs = previewReceivedMs,
+            senderSocketSendAtMs = senderSocketSendAtMs,
+            androidReceiveWallClockMs = androidReceiveWallClockMs,
             leftBitmap = leftBitmap.bitmap,
             rightBitmap = rightBitmap.bitmap,
             messageSizeBytes = messageBytes.size,
@@ -76,6 +87,7 @@ class JetsonBinaryFrameDecoder {
                 reuseHitCount = leftStats.reuseHitCount + rightStats.reuseHitCount,
                 reuseFallbackCount = leftStats.reuseFallbackCount + rightStats.reuseFallbackCount,
             ),
+            thermalHotspots = thermalHotspots,
         )
     }
 

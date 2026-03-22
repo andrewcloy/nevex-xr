@@ -8,9 +8,11 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,10 +45,37 @@ class JetsonStreamRepository(
         val receiveToPresentationLatencyMs: Float?,
     )
 
+    private data class WebSocketTraceSession(
+        val generation: Long,
+        val endpointUrl: String,
+        val connectRequestedAtElapsedNanos: Long,
+        var socketOpenAtElapsedNanos: Long? = null,
+        var firstCapabilitiesAtElapsedNanos: Long? = null,
+        var firstCapabilitiesStereoFormatNote: String? = null,
+        var firstTransportStatusAtElapsedNanos: Long? = null,
+        var firstTransportState: String? = null,
+        var firstTransportStatusText: String? = null,
+        var firstSourceStatusAtElapsedNanos: Long? = null,
+        var firstSourceState: String? = null,
+        var firstSourceStatusText: String? = null,
+        var firstBinaryReceiptAtElapsedNanos: Long? = null,
+        var firstBinarySizeBytes: Int? = null,
+        var firstBinaryDecodeAttemptAtElapsedNanos: Long? = null,
+        var firstBinaryDecodeSucceededAtElapsedNanos: Long? = null,
+        var firstBinaryFrameId: Long? = null,
+        var firstBinaryDecodeError: String? = null,
+        var appInitiatedCloseAtElapsedNanos: Long? = null,
+        var appInitiatedCloseReason: String? = null,
+    )
+
     private companion object {
         const val TAG = "NevexXrStream"
         const val PERFORMANCE_LOG_INTERVAL_FRAMES = 300L
         const val MAX_BUFFERED_BINARY_FRAMES = 3
+        const val FIRST_FRAME_ACTIVATION_TIMEOUT_MS = 3_500L
+        const val HEALTHY_STARTUP_FIRST_FRAME_GRACE_MS = 500L
+        const val ZOMBIE_SESSION_RECONNECT_DELAY_MS = 2_000L
+        const val MAX_SOCKET_TRACE_SESSIONS = 8
         const val PRESENT_STALL_THRESHOLD_NANOS = 30_000_000L
         const val QUEUE_SPIKE_CORRELATION_THRESHOLD_NANOS = 8_000_000L
         const val IDLE_GAP_CORRELATION_THRESHOLD_NANOS = 4_000_000L
@@ -78,6 +107,7 @@ class JetsonStreamRepository(
     private data class QueuedBinaryFrame(
         val bytes: ByteArray,
         val receivedAtElapsedNanos: Long,
+        val androidReceiveWallClockMs: Long,
         val generation: Long,
     )
 
@@ -85,6 +115,7 @@ class JetsonStreamRepository(
         val diagnosticsLabel: String,
     ) {
         PreDecodeBufferFullEviction("pre-decode-buffer-full-eviction"),
+        PreDecodeSupersededByNewerFrame("pre-decode-superseded-by-newer-frame"),
     }
 
     private val okHttpClient = OkHttpClient.Builder()
@@ -157,14 +188,28 @@ class JetsonStreamRepository(
 
     private var activeSocket: WebSocket? = null
     private var connectionGeneration: Long = 0L
+    private var firstFrameActivationWatchdogJob: Job? = null
+    private var pendingZombieSessionReconnectJob: Job? = null
+    private val webSocketTraceSessionsLock = Any()
+    private val webSocketTraceSessions = LinkedHashMap<Long, WebSocketTraceSession>()
 
     fun connect(endpoint: JetsonEndpoint) {
+        cancelFirstFrameActivationWatchdog()
+        cancelPendingZombieSessionReconnect()
+        noteAppInitiatedSocketCancel(
+            generation = connectionGeneration,
+            reason = "connect_replaces_existing_socket",
+        )
         closeActiveSocket()
         resetFrameState()
         Log.i(TAG, "Connecting to ${endpoint.toWebSocketUrl()}")
 
         connectionGeneration += 1L
         val generation = connectionGeneration
+        startWebSocketTraceSession(
+            endpoint = endpoint,
+            generation = generation,
+        )
 
         _snapshot.value = JetsonStreamSnapshot(
             endpoint = endpoint,
@@ -184,6 +229,12 @@ class JetsonStreamRepository(
     }
 
     fun disconnect() {
+        cancelFirstFrameActivationWatchdog()
+        cancelPendingZombieSessionReconnect()
+        noteAppInitiatedSocketCancel(
+            generation = connectionGeneration,
+            reason = "disconnect_requested",
+        )
         connectionGeneration += 1L
         closeActiveSocket()
         resetFrameState()
@@ -194,6 +245,7 @@ class JetsonStreamRepository(
                 lifecycle = JetsonLifecycle.Disconnected,
                 lifecycleText = "Disconnected",
                 statusText = "Connect to resume the live stereo view.",
+                sourceHealthText = "Disconnected",
                 hasLiveFrame = false,
                 lastError = null,
             )
@@ -265,6 +317,327 @@ class JetsonStreamRepository(
         activeSocket = null
     }
 
+    private fun startWebSocketTraceSession(
+        endpoint: JetsonEndpoint,
+        generation: Long,
+    ) {
+        val startedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+        synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation] = WebSocketTraceSession(
+                generation = generation,
+                endpointUrl = endpoint.toWebSocketUrl(),
+                connectRequestedAtElapsedNanos = startedAtElapsedNanos,
+            )
+            while (webSocketTraceSessions.size > MAX_SOCKET_TRACE_SESSIONS) {
+                val oldestGeneration = webSocketTraceSessions.entries.firstOrNull()?.key ?: break
+                webSocketTraceSessions.remove(oldestGeneration)
+            }
+        }
+        logWebSocketTraceEvent(
+            generation = generation,
+            event = "connect_requested",
+            atElapsedNanos = startedAtElapsedNanos,
+            details = "url=${endpoint.toWebSocketUrl()}",
+        )
+    }
+
+    private fun logWebSocketTraceEvent(
+        generation: Long,
+        event: String,
+        atElapsedNanos: Long,
+        details: String,
+    ) {
+        val traceSession = synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation]
+        }
+        val sinceConnectMs = traceSession?.connectRequestedAtElapsedNanos?.let { startedAt ->
+            formatMetric(nanosToMilliseconds((atElapsedNanos - startedAt).coerceAtLeast(0L)))
+        } ?: "-"
+        val sinceOpenMs = traceSession?.socketOpenAtElapsedNanos?.let { openedAt ->
+            formatMetric(nanosToMilliseconds((atElapsedNanos - openedAt).coerceAtLeast(0L)))
+        } ?: "-"
+        val hadBinary = traceSession?.firstBinaryReceiptAtElapsedNanos != null
+        val appClosed = traceSession?.appInitiatedCloseAtElapsedNanos != null
+        Log.i(
+            TAG,
+            "WS trace: g=$generation event=$event " +
+                "sinceConnectMs=$sinceConnectMs sinceOpenMs=$sinceOpenMs " +
+                "hadBinary=$hadBinary appClosed=$appClosed $details",
+        )
+    }
+
+    private fun noteWebSocketOpened(
+        endpoint: JetsonEndpoint,
+        generation: Long,
+        openedAtElapsedNanos: Long,
+    ) {
+        synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation]?.let { session ->
+                if (session.socketOpenAtElapsedNanos == null) {
+                    session.socketOpenAtElapsedNanos = openedAtElapsedNanos
+                }
+            }
+        }
+        logWebSocketTraceEvent(
+            generation = generation,
+            event = "socket_open",
+            atElapsedNanos = openedAtElapsedNanos,
+            details = "url=${endpoint.toWebSocketUrl()}",
+        )
+    }
+
+    private fun traceIncomingTextMessage(
+        generation: Long,
+        message: String,
+        receivedAtElapsedNanos: Long,
+        stale: Boolean,
+    ) {
+        val envelope = runCatching { JSONObject(message) }.getOrNull()
+        val messageType = envelope?.optString("messageType")
+            ?.takeIf(String::isNotBlank)
+            ?: "unknown"
+        val payload = envelope?.optJSONObject("payload")
+        when (messageType) {
+            "capabilities" -> noteFirstCapabilities(
+                generation = generation,
+                receivedAtElapsedNanos = receivedAtElapsedNanos,
+                stereoFormatNote = payload?.optStringOrNull("stereoFormatNote"),
+            )
+            "transport_status" -> noteFirstTransportStatus(
+                generation = generation,
+                receivedAtElapsedNanos = receivedAtElapsedNanos,
+                transportState = payload?.optStringOrNull("transportState"),
+                statusText = payload?.optStringOrNull("statusText"),
+            )
+            "source_status" -> noteFirstSourceStatus(
+                generation = generation,
+                receivedAtElapsedNanos = receivedAtElapsedNanos,
+                sourceState = payload?.optStringOrNull("sourceState"),
+                statusText = payload?.optStringOrNull("statusText"),
+            )
+        }
+        if (stale) {
+            logWebSocketTraceEvent(
+                generation = generation,
+                event = "text_message_ignored_stale",
+                atElapsedNanos = receivedAtElapsedNanos,
+                details = "messageType=$messageType size=${message.toByteArray().size}",
+            )
+        }
+    }
+
+    private fun noteFirstCapabilities(
+        generation: Long,
+        receivedAtElapsedNanos: Long,
+        stereoFormatNote: String?,
+    ) {
+        var shouldLog = false
+        synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation]?.let { session ->
+                if (session.firstCapabilitiesAtElapsedNanos == null) {
+                    session.firstCapabilitiesAtElapsedNanos = receivedAtElapsedNanos
+                    session.firstCapabilitiesStereoFormatNote = stereoFormatNote
+                    shouldLog = true
+                }
+            }
+        }
+        if (shouldLog) {
+            logWebSocketTraceEvent(
+                generation = generation,
+                event = "first_capabilities",
+                atElapsedNanos = receivedAtElapsedNanos,
+                details = "stereoFormatNote=${stereoFormatNote.toTraceValue()}",
+            )
+        }
+    }
+
+    private fun noteFirstTransportStatus(
+        generation: Long,
+        receivedAtElapsedNanos: Long,
+        transportState: String?,
+        statusText: String?,
+    ) {
+        var shouldLog = false
+        synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation]?.let { session ->
+                if (session.firstTransportStatusAtElapsedNanos == null) {
+                    session.firstTransportStatusAtElapsedNanos = receivedAtElapsedNanos
+                    session.firstTransportState = transportState
+                    session.firstTransportStatusText = statusText
+                    shouldLog = true
+                }
+            }
+        }
+        if (shouldLog) {
+            logWebSocketTraceEvent(
+                generation = generation,
+                event = "first_transport_status",
+                atElapsedNanos = receivedAtElapsedNanos,
+                details = "transportState=${transportState.toTraceValue()} statusText=${statusText.toTraceValue()}",
+            )
+        }
+    }
+
+    private fun noteFirstSourceStatus(
+        generation: Long,
+        receivedAtElapsedNanos: Long,
+        sourceState: String?,
+        statusText: String?,
+    ) {
+        var shouldLog = false
+        synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation]?.let { session ->
+                if (session.firstSourceStatusAtElapsedNanos == null) {
+                    session.firstSourceStatusAtElapsedNanos = receivedAtElapsedNanos
+                    session.firstSourceState = sourceState
+                    session.firstSourceStatusText = statusText
+                    shouldLog = true
+                }
+            }
+        }
+        if (shouldLog) {
+            logWebSocketTraceEvent(
+                generation = generation,
+                event = "first_source_status",
+                atElapsedNanos = receivedAtElapsedNanos,
+                details = "sourceState=${sourceState.toTraceValue()} statusText=${statusText.toTraceValue()}",
+            )
+        }
+    }
+
+    private fun noteFirstBinaryReceipt(
+        generation: Long,
+        receivedAtElapsedNanos: Long,
+        byteCount: Int,
+        stale: Boolean,
+    ) {
+        var shouldLog = false
+        synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation]?.let { session ->
+                if (session.firstBinaryReceiptAtElapsedNanos == null) {
+                    session.firstBinaryReceiptAtElapsedNanos = receivedAtElapsedNanos
+                    session.firstBinarySizeBytes = byteCount
+                    shouldLog = true
+                }
+            }
+        }
+        if (shouldLog) {
+            logWebSocketTraceEvent(
+                generation = generation,
+                event = "first_binary_websocket_message",
+                atElapsedNanos = receivedAtElapsedNanos,
+                details = "bytes=$byteCount stale=$stale",
+            )
+        } else if (stale) {
+            logWebSocketTraceEvent(
+                generation = generation,
+                event = "binary_message_ignored_stale",
+                atElapsedNanos = receivedAtElapsedNanos,
+                details = "bytes=$byteCount",
+            )
+        }
+    }
+
+    private fun noteFirstBinaryDecodeAttempt(
+        generation: Long,
+        decodeStartedAtElapsedNanos: Long,
+        byteCount: Int,
+        queueWaitNanos: Long,
+    ) {
+        var shouldLog = false
+        synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation]?.let { session ->
+                if (session.firstBinaryDecodeAttemptAtElapsedNanos == null) {
+                    session.firstBinaryDecodeAttemptAtElapsedNanos = decodeStartedAtElapsedNanos
+                    shouldLog = true
+                }
+            }
+        }
+        if (shouldLog) {
+            logWebSocketTraceEvent(
+                generation = generation,
+                event = "first_binary_decode_attempt",
+                atElapsedNanos = decodeStartedAtElapsedNanos,
+                details = "bytes=$byteCount queueWaitMs=${formatMetric(nanosToMilliseconds(queueWaitNanos))}",
+            )
+        }
+    }
+
+    private fun noteFirstBinaryDecodeSuccess(
+        generation: Long,
+        decodeFinishedAtElapsedNanos: Long,
+        frameId: Long,
+        byteCount: Int,
+    ) {
+        var shouldLog = false
+        synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation]?.let { session ->
+                if (session.firstBinaryDecodeSucceededAtElapsedNanos == null) {
+                    session.firstBinaryDecodeSucceededAtElapsedNanos = decodeFinishedAtElapsedNanos
+                    session.firstBinaryFrameId = frameId
+                    shouldLog = true
+                }
+            }
+        }
+        if (shouldLog) {
+            logWebSocketTraceEvent(
+                generation = generation,
+                event = "first_binary_decode_success",
+                atElapsedNanos = decodeFinishedAtElapsedNanos,
+                details = "frameId=$frameId bytes=$byteCount",
+            )
+        }
+    }
+
+    private fun noteFirstBinaryDecodeFailure(
+        generation: Long,
+        decodeFailedAtElapsedNanos: Long,
+        byteCount: Int,
+        error: Throwable,
+    ) {
+        var shouldLog = false
+        synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation]?.let { session ->
+                if (session.firstBinaryDecodeError == null) {
+                    session.firstBinaryDecodeError = error.toTraceValue()
+                    shouldLog = true
+                }
+            }
+        }
+        if (shouldLog) {
+            logWebSocketTraceEvent(
+                generation = generation,
+                event = "first_binary_decode_failure",
+                atElapsedNanos = decodeFailedAtElapsedNanos,
+                details = "bytes=$byteCount error=${error.toTraceValue()}",
+            )
+        }
+    }
+
+    private fun noteAppInitiatedSocketCancel(
+        generation: Long,
+        reason: String,
+    ) {
+        if (activeSocket == null) {
+            return
+        }
+        val cancelAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+        synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation]?.let { session ->
+                if (session.appInitiatedCloseAtElapsedNanos == null) {
+                    session.appInitiatedCloseAtElapsedNanos = cancelAtElapsedNanos
+                    session.appInitiatedCloseReason = reason
+                }
+            }
+        }
+        logWebSocketTraceEvent(
+            generation = generation,
+            event = "app_initiated_socket_cancel",
+            atElapsedNanos = cancelAtElapsedNanos,
+            details = "reason=${reason.toTraceValue()}",
+        )
+    }
+
     private fun resetFrameState() {
         receiveRateMeter.reset()
         binaryEnqueueRateMeter.reset()
@@ -315,13 +688,64 @@ class JetsonStreamRepository(
         _frameState.value = StereoRenderableFrame()
     }
 
+    private fun invalidateDisconnectedSession() {
+        connectionGeneration += 1L
+        activeSocket = null
+        binaryDrainRunning.set(false)
+        resetFrameState()
+    }
+
+    private fun markStreamUnavailable(
+        lifecycle: JetsonLifecycle,
+        lifecycleText: String,
+        statusText: String,
+        sourceHealthText: String,
+        lastError: String?,
+        lastMessageType: String? = null,
+        lastMessageSizeBytes: Int? = null,
+        invalidateSession: Boolean = false,
+    ) {
+        cancelFirstFrameActivationWatchdog()
+        if (invalidateSession) {
+            invalidateDisconnectedSession()
+        } else {
+            resetFrameState()
+        }
+        _snapshot.update { current ->
+            current.copy(
+                connected = false,
+                lifecycle = lifecycle,
+                lifecycleText = lifecycleText,
+                statusText = statusText,
+                sourceHealthText = sourceHealthText,
+                lastMessageType = lastMessageType ?: current.lastMessageType,
+                lastMessageSizeBytes = lastMessageSizeBytes ?: current.lastMessageSizeBytes,
+                hasLiveFrame = false,
+                lastError = lastError,
+            )
+        }
+    }
+
     private fun createListener(
         endpoint: JetsonEndpoint,
         generation: Long,
     ): WebSocketListener {
         return object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (isStale(generation)) {
+                val openedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+                noteWebSocketOpened(
+                    endpoint = endpoint,
+                    generation = generation,
+                    openedAtElapsedNanos = openedAtElapsedNanos,
+                )
+                val stale = isStale(generation)
+                if (stale) {
+                    logWebSocketTraceEvent(
+                        generation = generation,
+                        event = "socket_open_ignored_stale",
+                        atElapsedNanos = openedAtElapsedNanos,
+                        details = "url=${endpoint.toWebSocketUrl()}",
+                    )
                     return
                 }
                 Log.i(TAG, "WebSocket opened for ${endpoint.toWebSocketUrl()}")
@@ -336,84 +760,132 @@ class JetsonStreamRepository(
                         lastError = null,
                     )
                 }
+                startFirstFrameActivationWatchdog(
+                    endpoint = endpoint,
+                    generation = generation,
+                )
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (isStale(generation)) {
+                val receivedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+                val stale = isStale(generation)
+                traceIncomingTextMessage(
+                    generation = generation,
+                    message = text,
+                    receivedAtElapsedNanos = receivedAtElapsedNanos,
+                    stale = stale,
+                )
+                if (stale) {
                     return
                 }
-                val receivedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+                val androidReceiveWallClockMs = System.currentTimeMillis()
                 handleTextMessage(
                     message = text,
+                    endpoint = endpoint,
                     generation = generation,
                     receivedAtElapsedNanos = receivedAtElapsedNanos,
+                    androidReceiveWallClockMs = androidReceiveWallClockMs,
                 )
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (isStale(generation)) {
+                val receivedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+                val stale = isStale(generation)
+                noteFirstBinaryReceipt(
+                    generation = generation,
+                    receivedAtElapsedNanos = receivedAtElapsedNanos,
+                    byteCount = bytes.size,
+                    stale = stale,
+                )
+                if (stale) {
                     return
                 }
-                val receivedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+                val androidReceiveWallClockMs = System.currentTimeMillis()
                 queueLatestBinaryFrame(
                     frameBytes = bytes.toByteArray(),
                     generation = generation,
                     receivedAtElapsedNanos = receivedAtElapsedNanos,
+                    androidReceiveWallClockMs = androidReceiveWallClockMs,
                 )
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                if (isStale(generation)) {
+                val closingAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+                val stale = isStale(generation)
+                logWebSocketTraceEvent(
+                    generation = generation,
+                    event = "socket_on_closing",
+                    atElapsedNanos = closingAtElapsedNanos,
+                    details = "stale=$stale code=$code reason=${reason.toTraceValue()}",
+                )
+                if (stale) {
                     return
                 }
                 Log.i(TAG, "WebSocket closing: code=$code reason=$reason")
-                _snapshot.update {
-                    it.copy(
-                        connected = false,
-                        lifecycle = JetsonLifecycle.Disconnected,
-                        lifecycleText = "Connection closing",
-                        statusText = reason.ifBlank { "The Jetson endpoint is closing the socket." },
-                    )
-                }
+                markStreamUnavailable(
+                    lifecycle = JetsonLifecycle.Disconnected,
+                    lifecycleText = "Connection closing",
+                    statusText = reason.ifBlank { "The Jetson endpoint is closing the socket." },
+                    sourceHealthText = "Connection closing",
+                    lastError = null,
+                    invalidateSession = true,
+                )
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (isStale(generation)) {
+                val closedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+                val stale = isStale(generation)
+                logWebSocketTraceEvent(
+                    generation = generation,
+                    event = "socket_on_closed",
+                    atElapsedNanos = closedAtElapsedNanos,
+                    details = "stale=$stale code=$code reason=${reason.toTraceValue()}",
+                )
+                if (stale) {
                     return
                 }
                 Log.i(TAG, "WebSocket closed: code=$code reason=$reason")
-                _snapshot.update {
-                    it.copy(
-                        connected = false,
-                        lifecycle = JetsonLifecycle.Disconnected,
-                        lifecycleText = "Disconnected",
-                        statusText = reason.ifBlank { "The Jetson endpoint closed the connection." },
-                    )
-                }
+                markStreamUnavailable(
+                    lifecycle = JetsonLifecycle.Disconnected,
+                    lifecycleText = "Disconnected",
+                    statusText = reason.ifBlank { "The Jetson endpoint closed the connection." },
+                    sourceHealthText = "Disconnected",
+                    lastError = null,
+                    invalidateSession = true,
+                )
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (isStale(generation)) {
+                val failedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+                val stale = isStale(generation)
+                logWebSocketTraceEvent(
+                    generation = generation,
+                    event = "socket_on_failure",
+                    atElapsedNanos = failedAtElapsedNanos,
+                    details = "stale=$stale responseCode=${response?.code ?: -1} error=${t.toTraceValue()}",
+                )
+                if (stale) {
                     return
                 }
                 Log.e(TAG, "WebSocket failure", t)
-                _snapshot.update {
-                    it.copy(
-                        connected = false,
-                        lifecycle = JetsonLifecycle.Error,
-                        lifecycleText = "Connection failed",
-                        statusText = "Unable to reach the Jetson stream.",
-                        lastError = t.message ?: "Unknown WebSocket failure.",
-                    )
-                }
+                markStreamUnavailable(
+                    lifecycle = JetsonLifecycle.Error,
+                    lifecycleText = "Connection failed",
+                    statusText = "Unable to reach the Jetson stream.",
+                    sourceHealthText = "Connection lost",
+                    lastError = t.message ?: "Unknown WebSocket failure.",
+                    invalidateSession = true,
+                )
             }
         }
     }
 
     private fun handleTextMessage(
         message: String,
+        endpoint: JetsonEndpoint,
         generation: Long,
         receivedAtElapsedNanos: Long,
+        androidReceiveWallClockMs: Long,
     ) {
         val messageSizeBytes = message.toByteArray().size
         try {
@@ -435,6 +907,12 @@ class JetsonStreamRepository(
                             statusText = "Jetson capabilities received.",
                         )
                     }
+                    maybeRecoverZombieSession(
+                        endpoint = endpoint,
+                        generation = generation,
+                        messageType = messageType,
+                        payload = payload,
+                    )
                 }
 
                 "transport_status" -> {
@@ -446,11 +924,42 @@ class JetsonStreamRepository(
                     } else {
                         _snapshot.value.connected
                     }
-                    val lifecycleText = when {
-                        transportState.equals("reconnecting", ignoreCase = true) -> "Retry scheduled"
-                        _snapshot.value.hasLiveFrame -> "Receiving stereo_frame"
-                        connected -> "Awaiting first frame"
-                        else -> "WebSocket open"
+                    val isReconnecting = transportState.equals("reconnecting", ignoreCase = true)
+                    if (isReconnecting || !connected) {
+                        markStreamUnavailable(
+                            lifecycle = if (isReconnecting) {
+                                JetsonLifecycle.Connecting
+                            } else {
+                                JetsonLifecycle.Disconnected
+                            },
+                            lifecycleText = if (isReconnecting) {
+                                "Retry scheduled"
+                            } else {
+                                "Disconnected"
+                            },
+                            statusText = payload.optString("statusText")
+                                .takeIf(String::isNotBlank)
+                                ?: if (isReconnecting) {
+                                    "Transport retry scheduled."
+                                } else {
+                                    "Transport reported the stream as disconnected."
+                                },
+                            sourceHealthText = if (isReconnecting) {
+                                "Reconnecting"
+                            } else {
+                                "Disconnected"
+                            },
+                            lastError = parseErrorText ?: reportedError,
+                            lastMessageType = "transport_status",
+                            lastMessageSizeBytes = messageSizeBytes,
+                            invalidateSession = false,
+                        )
+                        return
+                    }
+                    val lifecycleText = if (_snapshot.value.hasLiveFrame) {
+                        "Receiving stereo_frame"
+                    } else {
+                        "Awaiting first frame"
                     }
                     _snapshot.update {
                         it.copy(
@@ -467,9 +976,15 @@ class JetsonStreamRepository(
                                 ?: "Transport update received.",
                             lastMessageType = "transport_status",
                             lastMessageSizeBytes = messageSizeBytes,
-                            lastError = parseErrorText ?: reportedError ?: it.lastError,
+                            lastError = parseErrorText ?: reportedError,
                         )
                     }
+                    maybeRecoverZombieSession(
+                        endpoint = endpoint,
+                        generation = generation,
+                        messageType = messageType,
+                        payload = payload,
+                    )
                 }
 
                 "source_status" -> {
@@ -480,8 +995,13 @@ class JetsonStreamRepository(
                         ?: payload.optString("sourceState").takeIf(String::isNotBlank)
                         ?: "running"
                     _snapshot.update {
+                        val currentSourceHealthText = if (it.connected || it.hasLiveFrame) {
+                            humanizeToken(sourceHealth)
+                        } else {
+                            it.sourceHealthText
+                        }
                         it.copy(
-                            sourceHealthText = humanizeToken(sourceHealth),
+                            sourceHealthText = currentSourceHealthText,
                             statusText = payload.optString("statusText")
                                 .takeIf(String::isNotBlank)
                                 ?: it.statusText,
@@ -489,6 +1009,12 @@ class JetsonStreamRepository(
                             lastMessageSizeBytes = messageSizeBytes,
                         )
                     }
+                    maybeRecoverZombieSession(
+                        endpoint = endpoint,
+                        generation = generation,
+                        messageType = messageType,
+                        payload = payload,
+                    )
                 }
 
                 "error" -> {
@@ -504,6 +1030,12 @@ class JetsonStreamRepository(
                                 ?: "Unknown sender error.",
                         )
                     }
+                    maybeRecoverZombieSession(
+                        endpoint = endpoint,
+                        generation = generation,
+                        messageType = messageType,
+                        payload = payload,
+                    )
                 }
 
                 "stereo_frame" -> {
@@ -513,6 +1045,7 @@ class JetsonStreamRepository(
                             val decodedFrame = jsonStereoFrameDecoder.decode(
                                 messageText = message,
                                 receivedAtElapsedNanos = receivedAtElapsedNanos,
+                                androidReceiveWallClockMs = androidReceiveWallClockMs,
                             )
                             publishFrame(
                                 frame = decodedFrame,
@@ -546,6 +1079,7 @@ class JetsonStreamRepository(
         frameBytes: ByteArray,
         generation: Long,
         receivedAtElapsedNanos: Long,
+        androidReceiveWallClockMs: Long,
     ) {
         binaryFrameReceiveCount.incrementAndGet()
         lastBinaryEnqueueFps = binaryEnqueueRateMeter.mark(nowMs = receivedAtElapsedNanos / 1_000_000L)
@@ -565,6 +1099,7 @@ class JetsonStreamRepository(
                 QueuedBinaryFrame(
                     bytes = frameBytes,
                     receivedAtElapsedNanos = receivedAtElapsedNanos,
+                    androidReceiveWallClockMs = androidReceiveWallClockMs,
                     generation = generation,
                 ),
             )
@@ -573,17 +1108,29 @@ class JetsonStreamRepository(
             }
             recordBufferedFrameCountSampleLocked()
         }
-        if (evictedFrameAgeMs != null && firstQueueDropLogged.compareAndSet(false, true)) {
-            Log.i(
-                TAG,
-                "First queueDrop occurred at ${QueueDropStage.PreDecodeBufferFullEviction.diagnosticsLabel} " +
-                    "before bitmap handoff: droppedFrameAgeMs=${formatMetric(evictedFrameAgeMs)}",
+        if (evictedFrameAgeMs != null) {
+            maybeLogFirstQueueDrop(
+                stage = QueueDropStage.PreDecodeBufferFullEviction,
+                details = "droppedFrameAgeMs=${formatMetric(evictedFrameAgeMs)}",
             )
         }
         if (!binaryDrainRunning.compareAndSet(false, true)) {
             return
         }
         startBinaryDrain(generation)
+    }
+
+    private fun maybeLogFirstQueueDrop(
+        stage: QueueDropStage,
+        details: String,
+    ) {
+        if (!firstQueueDropLogged.compareAndSet(false, true)) {
+            return
+        }
+        Log.i(
+            TAG,
+            "First queueDrop occurred at ${stage.diagnosticsLabel} before bitmap handoff: $details",
+        )
     }
 
     private fun startBinaryDrain(generation: Long) {
@@ -608,9 +1155,32 @@ class JetsonStreamRepository(
                         maxValue = maxBinaryQueueWaitNanos,
                         durationNanos = queueWaitNanos,
                     )
-                    val decodedFrame = binaryFrameDecoder.decode(
-                        messageBytes = nextFrame.bytes,
-                        receivedAtElapsedNanos = nextFrame.receivedAtElapsedNanos,
+                    noteFirstBinaryDecodeAttempt(
+                        generation = generation,
+                        decodeStartedAtElapsedNanos = decodeStartedNanos,
+                        byteCount = nextFrame.bytes.size,
+                        queueWaitNanos = queueWaitNanos,
+                    )
+                    val decodedFrame = try {
+                        binaryFrameDecoder.decode(
+                            messageBytes = nextFrame.bytes,
+                            receivedAtElapsedNanos = nextFrame.receivedAtElapsedNanos,
+                            androidReceiveWallClockMs = nextFrame.androidReceiveWallClockMs,
+                        )
+                    } catch (error: Throwable) {
+                        noteFirstBinaryDecodeFailure(
+                            generation = generation,
+                            decodeFailedAtElapsedNanos = SystemClock.elapsedRealtimeNanos(),
+                            byteCount = nextFrame.bytes.size,
+                            error = error,
+                        )
+                        throw error
+                    }
+                    noteFirstBinaryDecodeSuccess(
+                        generation = generation,
+                        decodeFinishedAtElapsedNanos = SystemClock.elapsedRealtimeNanos(),
+                        frameId = decodedFrame.frameId,
+                        byteCount = decodedFrame.messageSizeBytes,
                     )
                     publishFrame(
                         frame = decodedFrame,
@@ -669,6 +1239,10 @@ class JetsonStreamRepository(
         val nextFrameState = StereoRenderableFrame(
             frameId = frame.frameId,
             timestampMs = frame.timestampMs,
+            capturePtsMs = frame.capturePtsMs,
+            previewReceivedMs = frame.previewReceivedMs,
+            senderSocketSendAtMs = frame.senderSocketSendAtMs,
+            androidReceiveWallClockMs = frame.androidReceiveWallClockMs,
             leftBitmap = frame.leftBitmap,
             rightBitmap = frame.rightBitmap,
             messageSizeBytes = frame.messageSizeBytes,
@@ -689,6 +1263,7 @@ class JetsonStreamRepository(
             frameStatePublishedAtElapsedNanos = frameStatePublishedAtElapsedNanos,
             preDecodeQueueWaitNanos = preDecodeQueueWaitNanos,
             decodeIdleGapNanos = decodeIdleGapNanos,
+            thermalHotspots = frame.thermalHotspots,
             layoutHint = frame.layoutHint,
         )
 
@@ -714,6 +1289,8 @@ class JetsonStreamRepository(
         }
 
         if (firstLiveFrame) {
+            cancelFirstFrameActivationWatchdog()
+            cancelPendingZombieSessionReconnect()
             val snapshotUpdateStartedNanos = SystemClock.elapsedRealtimeNanos()
             _snapshot.update { current ->
                 current.copy(
@@ -721,7 +1298,11 @@ class JetsonStreamRepository(
                     lifecycle = JetsonLifecycle.ReceivingStereoFrame,
                     lifecycleText = "Receiving stereo_frame",
                     statusText = "Live stereo imagery flowing.",
-                    sourceHealthText = if (current.sourceHealthText == "Idle") "Healthy" else current.sourceHealthText,
+                    sourceHealthText = if (current.sourceHealthText.shouldYieldHealthyOnFirstLiveFrame()) {
+                        "Healthy"
+                    } else {
+                        current.sourceHealthText
+                    },
                     lastMessageType = "stereo_frame",
                     lastMessageSizeBytes = frame.messageSizeBytes,
                     hasLiveFrame = true,
@@ -788,8 +1369,9 @@ class JetsonStreamRepository(
                 "decodeMs=${formatMetric(current.decodeTimeMs)} " +
                 "handoffMs=${formatMetric(current.bitmapUpdateTimeMs)} " +
                 "decodeToPublishMs=${formatDurationSummary(lastDecodeToFrameStatePublishNanos, totalDecodeToFrameStatePublishNanos, maxDecodeToFrameStatePublishNanos, decodeToFrameStatePublishSampleCount)} " +
-                "decodeToPresentMs=${formatMetric(current.presentationLatencyMs)} " +
-                "receiveToPresentMs=${formatMetric(current.receiveToPresentationLatencyMs)} " +
+                "decodeToPostMs=${formatMetric(current.presentationLatencyMs)} " +
+                "receiveToPostMs=${formatMetric(current.receiveToPresentationLatencyMs)} " +
+                "sourceAgeMs=${formatMetric(sourceTimestampAgeMs(current.timestampMs))} " +
                 "reuse=${formatBitmapReuse(current.bitmapReuseStats)} " +
                 "dropped=${current.droppedFrameCount} " +
                 "queueDrops=${current.queuedFrameDropCount} " +
@@ -824,6 +1406,142 @@ class JetsonStreamRepository(
 
     private fun isStale(generation: Long): Boolean = generation != connectionGeneration
 
+    private fun startFirstFrameActivationWatchdog(
+        endpoint: JetsonEndpoint,
+        generation: Long,
+    ) {
+        cancelFirstFrameActivationWatchdog()
+        firstFrameActivationWatchdogJob = scope.launch {
+            delay(FIRST_FRAME_ACTIVATION_TIMEOUT_MS)
+            if (isStale(generation) || _snapshot.value.hasLiveFrame) {
+                return@launch
+            }
+            if (shouldGrantHealthyStartupFirstFrameGrace(generation)) {
+                logHealthyStartupFirstFrameGrace(generation)
+                delay(HEALTHY_STARTUP_FIRST_FRAME_GRACE_MS)
+                if (isStale(generation) || _snapshot.value.hasLiveFrame) {
+                    return@launch
+                }
+                recoverZombieSession(
+                    endpoint = endpoint,
+                    generation = generation,
+                    signal = ZombieSessionSignal(
+                        reason = "No live stereo frame arrived within 4.0 seconds of WebSocket open after healthy startup grace.",
+                        sourceHealthText = "No live frames",
+                    ),
+                )
+                return@launch
+            }
+            recoverZombieSession(
+                endpoint = endpoint,
+                generation = generation,
+                signal = ZombieSessionSignal(
+                    reason = "No live stereo frame arrived within 3.5 seconds of WebSocket open.",
+                    sourceHealthText = "No live frames",
+                ),
+            )
+        }
+    }
+
+    private fun shouldGrantHealthyStartupFirstFrameGrace(generation: Long): Boolean {
+        val traceSession = synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation]
+        } ?: return false
+        return shouldGrantHealthyStartupFirstFrameGrace(
+            transportState = traceSession.firstTransportState,
+            sourceState = traceSession.firstSourceState,
+        )
+    }
+
+    private fun logHealthyStartupFirstFrameGrace(generation: Long) {
+        val traceSession = synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation]
+        }
+        logWebSocketTraceEvent(
+            generation = generation,
+            event = "first_frame_timeout_grace",
+            atElapsedNanos = SystemClock.elapsedRealtimeNanos(),
+            details = "transportState=${traceSession?.firstTransportState.toTraceValue()} " +
+                "sourceState=${traceSession?.firstSourceState.toTraceValue()} " +
+                "graceMs=$HEALTHY_STARTUP_FIRST_FRAME_GRACE_MS",
+        )
+    }
+
+    private fun cancelFirstFrameActivationWatchdog() {
+        firstFrameActivationWatchdogJob?.cancel()
+        firstFrameActivationWatchdogJob = null
+    }
+
+    private fun cancelPendingZombieSessionReconnect() {
+        pendingZombieSessionReconnectJob?.cancel()
+        pendingZombieSessionReconnectJob = null
+    }
+
+    private fun maybeRecoverZombieSession(
+        endpoint: JetsonEndpoint,
+        generation: Long,
+        messageType: String,
+        payload: JSONObject,
+    ) {
+        if (_snapshot.value.hasLiveFrame) {
+            return
+        }
+        val signal = detectZombieSessionSignal(
+            messageType = messageType,
+            payload = payload,
+        ) ?: return
+        recoverZombieSession(
+            endpoint = endpoint,
+            generation = generation,
+            signal = signal,
+        )
+    }
+
+    private fun recoverZombieSession(
+        endpoint: JetsonEndpoint,
+        generation: Long,
+        signal: ZombieSessionSignal,
+    ) {
+        if (isStale(generation) || _snapshot.value.hasLiveFrame) {
+            return
+        }
+        cancelFirstFrameActivationWatchdog()
+        cancelPendingZombieSessionReconnect()
+
+        val currentSnapshot = _snapshot.value
+        Log.w(TAG, "Zombie session detected: ${signal.reason}")
+
+        noteAppInitiatedSocketCancel(
+            generation = generation,
+            reason = "recover_zombie:${signal.reason}",
+        )
+        connectionGeneration += 1L
+        val reconnectGeneration = connectionGeneration
+        closeActiveSocket()
+        resetFrameState()
+
+        _snapshot.value = currentSnapshot.copy(
+            endpoint = endpoint,
+            connected = false,
+            lifecycle = JetsonLifecycle.Connecting,
+            lifecycleText = "Retry scheduled",
+            statusText = "${signal.reason} Retrying live stream request...",
+            sourceHealthText = signal.sourceHealthText,
+            hasLiveFrame = false,
+            lastError = signal.reason,
+        )
+
+        pendingZombieSessionReconnectJob = scope.launch {
+            delay(ZOMBIE_SESSION_RECONNECT_DELAY_MS)
+            if (reconnectGeneration != connectionGeneration) {
+                return@launch
+            }
+            pendingZombieSessionReconnectJob = null
+            Log.i(TAG, "Retrying live stream request for ${endpoint.toWebSocketUrl()}")
+            connect(endpoint)
+        }
+    }
+
     private fun clearBufferedBinaryFrames() {
         synchronized(bufferedBinaryFramesLock) {
             bufferedBinaryFrames.clear()
@@ -837,7 +1555,24 @@ class JetsonStreamRepository(
             if (bufferedBinaryFrames.isEmpty()) {
                 return null
             }
-            val nextFrame = bufferedBinaryFrames.removeFirst()
+            val nextFrame = if (bufferedBinaryFrames.size == 1) {
+                bufferedBinaryFrames.removeFirst()
+            } else {
+                // If decode falls behind, skip buffered stale frames and decode the freshest frame next.
+                val freshestFrame = bufferedBinaryFrames.removeLast()
+                val oldestSupersededFrame = bufferedBinaryFrames.first()
+                val supersededFrameCount = bufferedBinaryFrames.size.toLong()
+                bufferedBinaryFrames.clear()
+                queuedFrameDropCount.addAndGet(supersededFrameCount)
+                overwriteDropCount.addAndGet(supersededFrameCount)
+                lastQueueDropStage.set(QueueDropStage.PreDecodeSupersededByNewerFrame)
+                maybeLogFirstQueueDrop(
+                    stage = QueueDropStage.PreDecodeSupersededByNewerFrame,
+                    details = "supersededFrames=$supersededFrameCount " +
+                        "supersededFrameAgeMs=${formatMetric(nanosToMilliseconds((freshestFrame.receivedAtElapsedNanos - oldestSupersededFrame.receivedAtElapsedNanos).coerceAtLeast(0L)))}",
+                )
+                freshestFrame
+            }
             recordBufferedFrameCountSampleLocked()
             return nextFrame
         }
@@ -1042,9 +1777,9 @@ class JetsonStreamRepository(
                     "fps=${formatMetric(eyeMetrics.lastReceiveFps)}/${formatMetric(eyeMetrics.lastPresentFps)} " +
                     "publishToPresenterMs=${eyeMetrics.publishToPresenterStats.summary()} " +
                     "frameReadyToLockMs=${eyeMetrics.frameReadyToLockStats.summary()} " +
-                    "presenterToPresentMs=${eyeMetrics.presenterToPresentStats.summary()} " +
-                    "decodeToPresentMs=${eyeMetrics.decodeToPresentStats.summary()} " +
-                    "receiveToPresentMs=${eyeMetrics.receiveToPresentStats.summary()} " +
+                    "presenterToPostMs=${eyeMetrics.presenterToPresentStats.summary()} " +
+                    "decodeToPostMs=${eyeMetrics.decodeToPresentStats.summary()} " +
+                    "receiveToPostMs=${eyeMetrics.receiveToPresentStats.summary()} " +
                     "stagesMs=q:${eyeMetrics.presenterToLockStats.summary()}," +
                     "lock:${eyeMetrics.lockCanvasStats.summary()}," +
                     "draw:${eyeMetrics.drawStats.summary()}," +
@@ -1298,6 +2033,14 @@ class JetsonStreamRepository(
 
 private fun nanosToMilliseconds(value: Long): Float = value / 1_000_000f
 
+private fun sourceTimestampAgeMs(timestampMs: Long?): Float? {
+    val sourceTimestampMs = timestampMs ?: return null
+    if (sourceTimestampMs <= 0L) {
+        return null
+    }
+    return (System.currentTimeMillis() - sourceTimestampMs).toFloat()
+}
+
 private fun formatMetric(value: Float?): String {
     return value?.let { metric ->
         String.format(Locale.US, "%.2f", metric)
@@ -1389,6 +2132,191 @@ private fun averageFloat(
     }
 }
 
+internal data class ZombieSessionSignal(
+    val reason: String,
+    val sourceHealthText: String,
+)
+
+internal fun shouldGrantHealthyStartupFirstFrameGrace(
+    transportState: String?,
+    sourceState: String?,
+): Boolean {
+    return transportState.equals("running", ignoreCase = true) &&
+        sourceState.equals("running", ignoreCase = true)
+}
+
+internal fun detectZombieSessionSignal(
+    messageType: String,
+    payload: JSONObject,
+): ZombieSessionSignal? {
+    return detectZombieSessionSignal(
+        messageType = messageType,
+        stereoFormatNote = payload.optStringOrNull("stereoFormatNote"),
+        transportStatusText = payload.optStringOrNull("statusText"),
+        transportLastError = payload.optStringOrNull("lastError"),
+        sourceState = payload.optStringOrNull("sourceState"),
+        sourceStatusText = payload.optStringOrNull("statusText"),
+        sourceLastError = payload.optStringOrNull("lastError"),
+        captureHealthState = payload.optJSONObject("cameraTelemetry")?.optStringOrNull("captureHealthState"),
+        errorCode = payload.optStringOrNull("code"),
+        errorMessage = payload.optStringOrNull("message"),
+    )
+}
+
+internal fun detectZombieSessionSignal(
+    messageType: String,
+    stereoFormatNote: String? = null,
+    transportStatusText: String? = null,
+    transportLastError: String? = null,
+    sourceState: String? = null,
+    sourceStatusText: String? = null,
+    sourceLastError: String? = null,
+    captureHealthState: String? = null,
+    errorCode: String? = null,
+    errorMessage: String? = null,
+): ZombieSessionSignal? {
+    return when (messageType) {
+        "capabilities" -> detectCapabilitiesZombieSignal(stereoFormatNote)
+        "transport_status" -> detectTransportZombieSignal(
+            statusText = transportStatusText,
+            lastError = transportLastError,
+        )
+        "source_status" -> detectSourceZombieSignal(
+            sourceState = sourceState,
+            statusText = sourceStatusText,
+            lastError = sourceLastError,
+            captureHealthState = captureHealthState,
+        )
+        "error" -> detectErrorZombieSignal(
+            code = errorCode,
+            message = errorMessage,
+        )
+        else -> null
+    }
+}
+
+private fun detectCapabilitiesZombieSignal(stereoFormatNote: String?): ZombieSessionSignal? {
+    // Capabilities are advisory only. The current backend can advertise a control-plane bridge note
+    // before source startup completes, so defer any non-live classification until stronger evidence
+    // arrives via source_status, error, transport denial, or the first-frame timeout.
+    return null
+}
+
+private fun detectTransportZombieSignal(
+    statusText: String?,
+    lastError: String?,
+): ZombieSessionSignal? {
+    return when {
+        statusText.indicatesControlPlaneOnly() || lastError.indicatesControlPlaneOnly() -> ZombieSessionSignal(
+            reason = "Transport reported a control-plane-only session without live stereo frames.",
+            sourceHealthText = "Control-plane only",
+        )
+        statusText.indicatesExplicitPreviewDenied() || lastError.indicatesExplicitPreviewDenied() -> ZombieSessionSignal(
+            reason = "Visible preview was denied, so live stereo frames cannot start.",
+            sourceHealthText = "Preview unavailable",
+        )
+        else -> null
+    }
+}
+
+private fun detectSourceZombieSignal(
+    sourceState: String?,
+    statusText: String?,
+    lastError: String?,
+    captureHealthState: String?,
+): ZombieSessionSignal? {
+    return when {
+        statusText.indicatesExplicitPreviewDenied() ||
+            lastError.indicatesExplicitPreviewDenied() -> ZombieSessionSignal(
+                reason = "Visible preview was denied, so live stereo frames cannot start.",
+                sourceHealthText = "Preview unavailable",
+            )
+        captureHealthState.equals("terminal_failure", ignoreCase = true) ||
+            statusText.indicatesPreviewPublisherFailure() ||
+            lastError.indicatesPreviewPublisherFailure() -> ZombieSessionSignal(
+                reason = "Preview publisher failed before the first live stereo frame arrived.",
+                sourceHealthText = "Preview failed",
+            )
+        sourceState.equals("error", ignoreCase = true) -> ZombieSessionSignal(
+            reason = "The stream source entered an error state before live stereo started.",
+            sourceHealthText = "Source error",
+        )
+        else -> null
+    }
+}
+
+private fun detectErrorZombieSignal(
+    code: String?,
+    message: String?,
+): ZombieSessionSignal? {
+    return when {
+        code.equals("source_provider_error", ignoreCase = true) ||
+            message.indicatesPreviewPublisherFailure() -> ZombieSessionSignal(
+                reason = "The sender source provider failed before the first live stereo frame arrived.",
+                sourceHealthText = "Source error",
+            )
+        message.indicatesControlPlaneOnly() -> ZombieSessionSignal(
+            reason = "The sender is running in control-plane-only mode without live stereo frames.",
+            sourceHealthText = "Control-plane only",
+        )
+        message.indicatesExplicitPreviewDenied() -> ZombieSessionSignal(
+            reason = "Visible preview was denied, so live stereo frames cannot start.",
+            sourceHealthText = "Preview unavailable",
+        )
+        else -> null
+    }
+}
+
+private fun JSONObject.optStringOrNull(name: String): String? {
+    return optString(name)
+        .takeIf(String::isNotBlank)
+}
+
+private fun String?.indicatesControlPlaneOnly(): Boolean {
+    val text = this ?: return false
+    return text.contains("continuous stereo_frame transport is intentionally disabled", ignoreCase = true) ||
+        text.contains("control-plane only", ignoreCase = true) ||
+        text.contains("control-plane-only", ignoreCase = true) ||
+        text.contains("control-plane bridge", ignoreCase = true)
+}
+
+private fun String?.indicatesExplicitPreviewDenied(): Boolean {
+    val text = this ?: return false
+    return text.contains("preview denied", ignoreCase = true) ||
+        (
+            text.contains("preview", ignoreCase = true) &&
+                text.contains("denied", ignoreCase = true)
+            )
+}
+
+private fun String?.indicatesPreviewPublisherFailure(): Boolean {
+    val text = this ?: return false
+    return text.contains("preview publisher failed", ignoreCase = true) ||
+        text.contains("source provider failed", ignoreCase = true) ||
+        text.contains("terminal_failure", ignoreCase = true) ||
+        text.contains("eos unexpectedly", ignoreCase = true)
+}
+
+private fun String?.toTraceValue(maxLength: Int = 180): String {
+    val normalized = this
+        ?.replace('\n', ' ')
+        ?.replace('\r', ' ')
+        ?.trim()
+        .orEmpty()
+    if (normalized.isBlank()) {
+        return "-"
+    }
+    return if (normalized.length <= maxLength) {
+        normalized
+    } else {
+        normalized.take(maxLength) + "..."
+    }
+}
+
+private fun Throwable.toTraceValue(): String {
+    return "${javaClass.simpleName}:${message.toTraceValue(140)}"
+}
+
 private fun humanizeToken(raw: String): String {
     return raw
         .replace('_', ' ')
@@ -1404,4 +2332,14 @@ private fun humanizeToken(raw: String): String {
                 }
             }
         }
+}
+
+private fun String.shouldYieldHealthyOnFirstLiveFrame(): Boolean {
+    return this.equals("Idle", ignoreCase = true) ||
+        this.equals("Connecting", ignoreCase = true) ||
+        this.equals("Awaiting stream", ignoreCase = true) ||
+        this.equals("Reconnecting", ignoreCase = true) ||
+        this.equals("Connection closing", ignoreCase = true) ||
+        this.equals("Connection lost", ignoreCase = true) ||
+        this.equals("Disconnected", ignoreCase = true)
 }
