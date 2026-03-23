@@ -1,6 +1,8 @@
 package com.nevex.xr.nativeapp.ui
 
 import android.content.Context
+import android.os.Build
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint
@@ -14,6 +16,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas as ComposeCanvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,6 +25,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -46,31 +50,45 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.xr.runtime.Session
 import androidx.xr.compose.platform.LocalSession
@@ -121,6 +139,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -137,7 +156,10 @@ private enum class StereoEyePanel(
 
 private const val UI_LOG_TAG = "NevexXrUi"
 private const val EYE_UPDATE_LOG_INTERVAL_FRAMES = 300L
+private const val EYE_RENDER_TRACE_LOG_INTERVAL_FRAMES = 300L
 private const val EYE_DISPLAY_ROTATION_DEGREES = 90f
+private const val FORCE_FULLSCREEN_HEADSET_COMPOSE_PATH = true
+private const val FULLSCREEN_COMPOSE_IMAGE_ROTATION_DEGREES = 180f
 private val StereoBinocularPanelWidth = 1608.dp
 private val StereoBinocularPanelHeight = 600.dp
 private val StereoBinocularEyeSpacing = 48.dp
@@ -158,15 +180,16 @@ fun NevexXrApp(
     initialPresenterExperimentMode: PresenterExperimentMode = PresenterExperimentMode.NormalBitmap,
     viewModel: NevexXrViewModel = viewModel(),
 ) {
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val menuUiState by viewModel.menuUiState.collectAsStateWithLifecycle()
-    val overlayUiState by viewModel.overlayUiState.collectAsStateWithLifecycle()
-    val bootSequenceUiState by viewModel.bootSequenceUiState.collectAsStateWithLifecycle()
-    val captureShellUiState by viewModel.captureShellUiState.collectAsStateWithLifecycle()
-    val operatorPreferencesReady by viewModel.operatorPreferencesReady.collectAsStateWithLifecycle()
+    val uiState by viewModel.uiState.collectAsState()
+    val menuUiState by viewModel.menuUiState.collectAsState()
+    val overlayUiState by viewModel.overlayUiState.collectAsState()
+    val bootSequenceUiState by viewModel.bootSequenceUiState.collectAsState()
+    val captureShellUiState by viewModel.captureShellUiState.collectAsState()
+    val operatorPreferencesReady by viewModel.operatorPreferencesReady.collectAsState()
     val appContext = LocalContext.current.applicationContext
     val session = LocalSession.current
     val presentationTarget = resolvePresentationTarget(session)
+    val useHeadsetFullscreenComposePath = shouldUseHeadsetFullscreenComposePath()
     var autoConnectTriggered by remember { mutableStateOf(false) }
     var previewBootConfigured by remember(previewBootModeOnStart) {
         mutableStateOf(!previewBootModeOnStart)
@@ -243,7 +266,7 @@ fun NevexXrApp(
             Log.i(UI_LOG_TAG, "Requesting Full Space after first live frame")
             session.scene.requestFullSpaceMode()
         } else if (uiState.hasLiveFrame) {
-            Log.i(UI_LOG_TAG, "XR session unavailable; staying in 2D fallback presentation")
+            Log.i(UI_LOG_TAG, "Using 2D fallback presentation path")
         }
     }
 
@@ -254,7 +277,25 @@ fun NevexXrApp(
         )
     }
 
+    LaunchedEffect(uiState.hasLiveFrame, presentationTarget, session, uiState.lifecycleText) {
+        Log.i(
+            UI_LOG_TAG,
+            "Render branch update: hasLiveFrame=${uiState.hasLiveFrame} " +
+                "target=${presentationTarget.toPanelLogLabel()} sessionPresent=${session != null} " +
+                "lifecycle=${uiState.lifecycleText}",
+        )
+    }
+
     NevexTheme {
+        if (useHeadsetFullscreenComposePath) {
+            HeadsetFullscreenComposeBinocularScreen(
+                uiState = uiState,
+                leftEyeUiState = viewModel.leftEyeUiState,
+                rightEyeUiState = viewModel.rightEyeUiState,
+                modifier = Modifier.fillMaxSize(),
+            )
+            return@NevexTheme
+        }
         val menuOverlayContent: @Composable (Modifier) -> Unit = { modifier ->
             MenuOverlayPanel(
                 menuUiState = menuUiState,
@@ -421,14 +462,189 @@ fun NevexXrApp(
     }
 }
 
+@Composable
+private fun HeadsetFullscreenComposeBinocularScreen(
+    uiState: NevexXrUiState,
+    leftEyeUiState: StateFlow<NevexEyeBitmapUiState>,
+    rightEyeUiState: StateFlow<NevexEyeBitmapUiState>,
+    modifier: Modifier = Modifier,
+) {
+    LaunchedEffect(Unit) {
+        Log.i(UI_LOG_TAG, "Headset fullscreen compose binocular screen composed")
+    }
+
+    Box(
+        modifier = modifier
+            .background(Color(0xFF050B16))
+            .traceLayoutNode("headset-fullscreen-compose-root")
+            .traceFirstDraw("headset-fullscreen-compose-root"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(28.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            Text(
+                text = "NEVEX HEADSET FULLSCREEN COMPOSE",
+                color = Color.White,
+                fontSize = 34.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                text = "${uiState.lifecycleText} | ${uiState.statusText}",
+                color = Color(0xFFE5ECFF),
+                fontSize = 20.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                FullscreenComposeEyePane(
+                    eye = StereoEyePanel.Left,
+                    eyeUiState = leftEyeUiState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                )
+                FullscreenComposeEyePane(
+                    eye = StereoEyePanel.Right,
+                    eyeUiState = rightEyeUiState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FullscreenComposeEyePane(
+    eye: StereoEyePanel,
+    eyeUiState: StateFlow<NevexEyeBitmapUiState>,
+    modifier: Modifier = Modifier,
+) {
+    val eyeState by eyeUiState.collectAsState()
+    val bitmap = eyeState.bitmap
+    val imageBitmap = remember(eyeState.frameId, eyeState.bitmapIdentityHash) { bitmap?.asImageBitmap() }
+    var lastLoggedFrameId by remember { mutableStateOf(-1L) }
+    val paneTag = remember(eye) { "${eye.title.lowercase(Locale.US).replace(' ', '-')}-fullscreen-pane" }
+    val placeholderColor = if (eye == StereoEyePanel.Left) {
+        Color(0xFF173EA8)
+    } else {
+        Color(0xFF8A2E00)
+    }
+
+    LaunchedEffect(eye) {
+        Log.i(UI_LOG_TAG, "${eye.title} fullscreen compose pane active")
+    }
+
+    LaunchedEffect(eyeState.frameId, eyeState.bitmapIdentityHash) {
+        val frameId = eyeState.frameId ?: return@LaunchedEffect
+        if (lastLoggedFrameId >= 0L && frameId - lastLoggedFrameId < EYE_RENDER_TRACE_LOG_INTERVAL_FRAMES) {
+            return@LaunchedEffect
+        }
+        lastLoggedFrameId = frameId
+        val contentProbe = bitmap?.let(::probeBitmapContent)
+        Log.i(
+            UI_LOG_TAG,
+            "${eye.title} fullscreen compose frame: frameId=$frameId " +
+                "bitmapId=${eyeState.bitmapIdentityHash ?: -1} " +
+                "bitmapSize=${bitmap?.width ?: -1}x${bitmap?.height ?: -1} " +
+                "bitmapConfig=${bitmap?.config ?: "null"} " +
+                "bitmapMutable=${bitmap?.isMutable ?: false} " +
+                "bitmapRecycled=${bitmap?.isRecycled ?: false} " +
+                "imageBitmapSize=${imageBitmap?.width ?: -1}x${imageBitmap?.height ?: -1} " +
+                "content=${contentProbe?.summary ?: "none"}",
+        )
+    }
+
+    Box(
+        modifier = modifier
+            .traceLayoutNode(paneTag)
+            .traceFirstDraw(paneTag)
+            .clip(MaterialTheme.shapes.large)
+            .background(Color.Black)
+            .border(2.dp, NevexBorder, MaterialTheme.shapes.large),
+    ) {
+        if (imageBitmap == null) {
+            ComposeCanvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .traceLayoutNode("$paneTag-placeholder")
+                    .traceFirstDraw("$paneTag-placeholder"),
+            ) {
+                drawRect(color = placeholderColor)
+            }
+        } else {
+            Image(
+                bitmap = imageBitmap,
+                contentDescription = "${eye.title} live view",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .traceLayoutNode("$paneTag-image")
+                    .traceFirstDraw("$paneTag-image")
+                    .rotate(FULLSCREEN_COMPOSE_IMAGE_ROTATION_DEGREES),
+            )
+        }
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = eye.title.uppercase(Locale.US),
+                color = Color.White,
+                fontSize = 28.sp,
+                fontWeight = FontWeight.ExtraBold,
+            )
+            Text(
+                text = if (imageBitmap == null) "PLACEHOLDER" else "LIVE BITMAP",
+                color = Color(0xFFE5ECFF),
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "frame ${eyeState.frameId ?: "--"}",
+                color = Color(0xFFE5ECFF),
+                fontSize = 16.sp,
+            )
+        }
+    }
+}
+
 private fun resolvePresentationTarget(
     session: Session?,
 ): StereoPresentationTarget {
-    return if (session != null) {
+    return if (session != null && !shouldForcePhysicalHeadsetFallback2DPresentation()) {
         StereoPresentationTarget.SpatialPanels
     } else {
         StereoPresentationTarget.Fallback2DPreview
     }
+}
+
+private fun shouldUseHeadsetFullscreenComposePath(): Boolean {
+    return FORCE_FULLSCREEN_HEADSET_COMPOSE_PATH && !isProbablyEmulatorRuntime()
+}
+
+private fun shouldForcePhysicalHeadsetFallback2DPresentation(): Boolean {
+    return !isProbablyEmulatorRuntime()
+}
+
+private fun isProbablyEmulatorRuntime(): Boolean {
+    return Build.FINGERPRINT.contains("generic", ignoreCase = true) ||
+        Build.MODEL.contains("sdk", ignoreCase = true) ||
+        Build.MODEL.contains("emulator", ignoreCase = true) ||
+        Build.PRODUCT.contains("emulator", ignoreCase = true)
 }
 
 @Composable
@@ -449,6 +665,9 @@ private fun StereoFallbackScreen(
     onEyePresenterFrameReceived: (StereoEyePresenterReceiveEvent) -> Unit,
     onFramePresented: (StereoEyeFramePresentedEvent) -> Unit,
 ) {
+    LaunchedEffect(Unit) {
+        Log.i(UI_LOG_TAG, "StereoFallbackScreen composed")
+    }
     Box(
         modifier = Modifier.fillMaxSize(),
     ) {
@@ -485,54 +704,61 @@ private fun StereoFallbackScreen(
                 }
             }
 
-            Box(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(320.dp),
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                EyeSurface(
-                    eye = StereoEyePanel.Left,
-                    uiState = uiState,
-                    frameUiState = frameUiState,
-                    eyeUiState = leftEyeUiState,
-                    overlayUiState = overlayUiState,
-                    presentationTarget = presentationTarget,
-                    showControls = false,
-                    menuVisible = menuUiState.isMenuVisible,
-                    showThermalHud = !shouldSuppressThermalHud(menuUiState.currentMenu),
-                    onDisconnect = onDisconnect,
-                    onToggleMenu = onToggleMenu,
-                    onToggleDiagnostics = onToggleDiagnostics,
-                    onTogglePerformanceInstrumentation = onTogglePerformanceInstrumentation,
-                    onCyclePresenterExperimentMode = onCyclePresenterExperimentMode,
-                    onEyePresenterFrameReceived = onEyePresenterFrameReceived,
-                    onFramePresented = onFramePresented,
-                )
-            }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                ) {
+                    EyeSurface(
+                        eye = StereoEyePanel.Left,
+                        uiState = uiState,
+                        frameUiState = frameUiState,
+                        eyeUiState = leftEyeUiState,
+                        overlayUiState = overlayUiState,
+                        presentationTarget = presentationTarget,
+                        showControls = false,
+                        menuVisible = menuUiState.isMenuVisible,
+                        showThermalHud = !shouldSuppressThermalHud(menuUiState.currentMenu),
+                        onDisconnect = onDisconnect,
+                        onToggleMenu = onToggleMenu,
+                        onToggleDiagnostics = onToggleDiagnostics,
+                        onTogglePerformanceInstrumentation = onTogglePerformanceInstrumentation,
+                        onCyclePresenterExperimentMode = onCyclePresenterExperimentMode,
+                        onEyePresenterFrameReceived = onEyePresenterFrameReceived,
+                        onFramePresented = onFramePresented,
+                    )
+                }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(320.dp),
-            ) {
-                EyeSurface(
-                    eye = StereoEyePanel.Right,
-                    uiState = uiState,
-                    frameUiState = frameUiState,
-                    eyeUiState = rightEyeUiState,
-                    overlayUiState = overlayUiState,
-                    presentationTarget = presentationTarget,
-                    showControls = false,
-                    menuVisible = menuUiState.isMenuVisible,
-                    showThermalHud = !shouldSuppressThermalHud(menuUiState.currentMenu),
-                    onDisconnect = onDisconnect,
-                    onToggleMenu = onToggleMenu,
-                    onToggleDiagnostics = onToggleDiagnostics,
-                    onTogglePerformanceInstrumentation = onTogglePerformanceInstrumentation,
-                    onCyclePresenterExperimentMode = onCyclePresenterExperimentMode,
-                    onEyePresenterFrameReceived = onEyePresenterFrameReceived,
-                    onFramePresented = onFramePresented,
-                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                ) {
+                    EyeSurface(
+                        eye = StereoEyePanel.Right,
+                        uiState = uiState,
+                        frameUiState = frameUiState,
+                        eyeUiState = rightEyeUiState,
+                        overlayUiState = overlayUiState,
+                        presentationTarget = presentationTarget,
+                        showControls = false,
+                        menuVisible = menuUiState.isMenuVisible,
+                        showThermalHud = !shouldSuppressThermalHud(menuUiState.currentMenu),
+                        onDisconnect = onDisconnect,
+                        onToggleMenu = onToggleMenu,
+                        onToggleDiagnostics = onToggleDiagnostics,
+                        onTogglePerformanceInstrumentation = onTogglePerformanceInstrumentation,
+                        onCyclePresenterExperimentMode = onCyclePresenterExperimentMode,
+                        onEyePresenterFrameReceived = onEyePresenterFrameReceived,
+                        onFramePresented = onFramePresented,
+                    )
+                }
             }
         }
 
@@ -743,6 +969,9 @@ private fun StereoLiveSpace(
 ) {
     val showPersistentLiveChrome = uiState.diagnosticsVisible || !uiState.isHealthy
     val showThermalHud = showPersistentLiveChrome && !shouldSuppressThermalHud(menuUiState.currentMenu)
+    LaunchedEffect(Unit) {
+        Log.i(UI_LOG_TAG, "StereoLiveSpace composed")
+    }
     Subspace {
         SpatialRow {
             SpatialPanel(
@@ -752,9 +981,14 @@ private fun StereoLiveSpace(
                 dragPolicy = MovePolicy(),
                 resizePolicy = ResizePolicy(),
             ) {
+                LaunchedEffect(Unit) {
+                    Log.i(UI_LOG_TAG, "StereoLiveSpace spatial panel content composed")
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .traceLayoutNode("spatial-panel-root")
+                        .traceFirstDraw("spatial-panel-root")
                         .clip(MaterialTheme.shapes.extraLarge)
                         .background(NevexPanelStrong.copy(alpha = 0.56f))
                         .border(1.dp, NevexBorder, MaterialTheme.shapes.extraLarge)
@@ -773,7 +1007,9 @@ private fun StereoLiveSpace(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .fillMaxHeight(),
+                                .fillMaxHeight()
+                                .traceLayoutNode("left-eye-host")
+                                .traceFirstDraw("left-eye-host"),
                         ) {
                             EyeSurface(
                                 eye = StereoEyePanel.Left,
@@ -797,7 +1033,9 @@ private fun StereoLiveSpace(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .fillMaxHeight(),
+                                .fillMaxHeight()
+                                .traceLayoutNode("right-eye-host")
+                                .traceFirstDraw("right-eye-host"),
                         ) {
                             EyeSurface(
                                 eye = StereoEyePanel.Right,
@@ -963,6 +1201,8 @@ private fun EyeSurface(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .traceLayoutNode("${eye.title.lowercase(Locale.US).replace(' ', '-')}-surface-root")
+            .traceFirstDraw("${eye.title.lowercase(Locale.US).replace(' ', '-')}-surface-root")
             .clip(MaterialTheme.shapes.large)
             .background(Color.Black)
             .border(1.dp, NevexBorder, MaterialTheme.shapes.large),
@@ -970,6 +1210,7 @@ private fun EyeSurface(
         StereoEyeBitmap(
             eye = eye,
             eyeUiState = eyeUiState,
+            presentationTarget = presentationTarget,
             experimentMode = uiState.presenterExperimentMode,
             instrumentationEnabled = uiState.performanceInstrumentationEnabled,
             onEyePresenterFrameReceived = onEyePresenterFrameReceived,
@@ -1075,11 +1316,23 @@ private fun EyeSurface(
 private fun StereoEyeBitmap(
     eye: StereoEyePanel,
     eyeUiState: StateFlow<NevexEyeBitmapUiState>,
+    presentationTarget: StereoPresentationTarget,
     experimentMode: PresenterExperimentMode,
     instrumentationEnabled: Boolean,
     onEyePresenterFrameReceived: (StereoEyePresenterReceiveEvent) -> Unit,
     onFramePresented: (StereoEyeFramePresentedEvent) -> Unit,
 ) {
+    if (presentationTarget == StereoPresentationTarget.SpatialPanels) {
+        StereoEyeComposeBitmapPresenter(
+            eye = eye,
+            eyeUiState = eyeUiState,
+            experimentMode = experimentMode,
+            instrumentationEnabled = instrumentationEnabled,
+            onEyePresenterFrameReceived = onEyePresenterFrameReceived,
+            onFramePresented = onFramePresented,
+        )
+        return
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
     AndroidView(
         modifier = Modifier.fillMaxSize(),
@@ -1108,6 +1361,172 @@ private fun StereoEyeBitmap(
             )
         },
     )
+}
+
+@Composable
+private fun StereoEyeComposeBitmapPresenter(
+    eye: StereoEyePanel,
+    eyeUiState: StateFlow<NevexEyeBitmapUiState>,
+    experimentMode: PresenterExperimentMode,
+    instrumentationEnabled: Boolean,
+    onEyePresenterFrameReceived: (StereoEyePresenterReceiveEvent) -> Unit,
+    onFramePresented: (StereoEyeFramePresentedEvent) -> Unit,
+) {
+    val eyeState by eyeUiState.collectAsState()
+    val bitmap = eyeState.bitmap
+    val imageBitmap = remember(bitmap) {
+        bitmap?.asImageBitmap()
+    }
+    var lastLoggedSubmittedFrameId by remember { mutableStateOf(-1L) }
+    var lastLoggedPresentedFrameId by remember { mutableStateOf(-1L) }
+    val canvasDrawLogged = remember(experimentMode, eye) { AtomicBoolean(false) }
+
+    LaunchedEffect(eye) {
+        Log.i(UI_LOG_TAG, "${eye.title} compose presenter active")
+    }
+
+    LaunchedEffect(
+        eyeState.frameId,
+        eyeState.bitmapIdentityHash,
+        experimentMode,
+        instrumentationEnabled,
+    ) {
+        val frameId = eyeState.frameId ?: return@LaunchedEffect
+        val receivedAtElapsedNanos = eyeState.receivedAtElapsedNanos ?: return@LaunchedEffect
+        val decodedAtElapsedNanos = eyeState.decodedAtElapsedNanos ?: return@LaunchedEffect
+        val frameStatePublishedAtElapsedNanos = eyeState.frameStatePublishedAtElapsedNanos ?: return@LaunchedEffect
+        val presenterReceivedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+        onEyePresenterFrameReceived(
+            StereoEyePresenterReceiveEvent(
+                eye = eye.eyeId,
+                experimentMode = experimentMode,
+                frameId = frameId,
+                receivedAtElapsedNanos = receivedAtElapsedNanos,
+                decodedAtElapsedNanos = decodedAtElapsedNanos,
+                frameStatePublishedAtElapsedNanos = frameStatePublishedAtElapsedNanos,
+                presenterReceivedAtElapsedNanos = presenterReceivedAtElapsedNanos,
+                preDecodeQueueWaitNanos = eyeState.preDecodeQueueWaitNanos,
+                decodeIdleGapNanos = eyeState.decodeIdleGapNanos,
+                supersededPendingFrame = false,
+            ),
+        )
+        if (
+            lastLoggedSubmittedFrameId < 0L ||
+            frameId - lastLoggedSubmittedFrameId >= EYE_RENDER_TRACE_LOG_INTERVAL_FRAMES
+        ) {
+            lastLoggedSubmittedFrameId = frameId
+            Log.i(
+                UI_LOG_TAG,
+                "${eye.title} compose presenter submit: frameId=$frameId mode=${experimentMode.wireValue} " +
+                    "bitmapId=${eyeState.bitmapIdentityHash ?: -1} " +
+                    "bitmapSize=${bitmap?.width ?: -1}x${bitmap?.height ?: -1}",
+            )
+        }
+
+        withFrameNanos {
+            val presentedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+            if (instrumentationEnabled) {
+                onFramePresented(
+                    StereoEyeFramePresentedEvent(
+                        eye = eye.eyeId,
+                        experimentMode = experimentMode,
+                        frameId = frameId,
+                        receivedAtElapsedNanos = receivedAtElapsedNanos,
+                        decodedAtElapsedNanos = decodedAtElapsedNanos,
+                        frameStatePublishedAtElapsedNanos = frameStatePublishedAtElapsedNanos,
+                        presenterReceivedAtElapsedNanos = presenterReceivedAtElapsedNanos,
+                        preDecodeQueueWaitNanos = eyeState.preDecodeQueueWaitNanos,
+                        decodeIdleGapNanos = eyeState.decodeIdleGapNanos,
+                        lockStartedAtElapsedNanos = presentedAtElapsedNanos,
+                        lockCompletedAtElapsedNanos = presentedAtElapsedNanos,
+                        unlockStartedAtElapsedNanos = presentedAtElapsedNanos,
+                        unlockCompletedAtElapsedNanos = presentedAtElapsedNanos,
+                        presentedAtElapsedNanos = presentedAtElapsedNanos,
+                    ),
+                )
+            }
+            if (
+                lastLoggedPresentedFrameId < 0L ||
+                frameId - lastLoggedPresentedFrameId >= EYE_RENDER_TRACE_LOG_INTERVAL_FRAMES
+            ) {
+                lastLoggedPresentedFrameId = frameId
+                Log.i(
+                    UI_LOG_TAG,
+                    "${eye.title} compose presenter draw: frameId=$frameId mode=${experimentMode.wireValue} " +
+                        "bitmapId=${eyeState.bitmapIdentityHash ?: -1} " +
+                        "bitmapSize=${bitmap?.width ?: -1}x${bitmap?.height ?: -1}",
+                )
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        when (experimentMode) {
+            PresenterExperimentMode.NormalBitmap -> {
+                ComposeCanvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .traceLayoutNode("${eye.title.lowercase(Locale.US).replace(' ', '-')}-compose-canvas")
+                        .traceFirstDraw("${eye.title.lowercase(Locale.US).replace(' ', '-')}-compose-canvas"),
+                ) {
+                    maybeLogComposeCanvasDraw(
+                        eye = eye,
+                        mode = experimentMode,
+                        drawSize = size,
+                        logged = canvasDrawLogged,
+                    )
+                    drawRect(Color.Black)
+                    imageBitmap?.let(::drawQuarterTurnComposeBitmap)
+                }
+            }
+
+            PresenterExperimentMode.ClearOnly -> {
+                ComposeCanvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .traceLayoutNode("${eye.title.lowercase(Locale.US).replace(' ', '-')}-compose-clear")
+                        .traceFirstDraw("${eye.title.lowercase(Locale.US).replace(' ', '-')}-compose-clear"),
+                ) {
+                    maybeLogComposeCanvasDraw(
+                        eye = eye,
+                        mode = experimentMode,
+                        drawSize = size,
+                        logged = canvasDrawLogged,
+                    )
+                    drawRect(Color.Black)
+                }
+            }
+
+            PresenterExperimentMode.TestPattern -> {
+                ComposeCanvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .traceLayoutNode("${eye.title.lowercase(Locale.US).replace(' ', '-')}-compose-pattern")
+                        .traceFirstDraw("${eye.title.lowercase(Locale.US).replace(' ', '-')}-compose-pattern"),
+                ) {
+                    maybeLogComposeCanvasDraw(
+                        eye = eye,
+                        mode = experimentMode,
+                        drawSize = size,
+                        logged = canvasDrawLogged,
+                    )
+                    drawComposeTestPattern()
+                }
+            }
+
+            PresenterExperimentMode.PostOnly -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black),
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -1719,6 +2138,8 @@ private class StereoEyeSurfaceView(
     private var presenterReceiveCallback: ((StereoEyePresenterReceiveEvent) -> Unit)? = null
     private var presentationCallback: ((StereoEyeFramePresentedEvent) -> Unit)? = null
     private var lastLoggedFrameId: Long = -1L
+    private var lastLoggedSubmittedFrameId: Long = -1L
+    private var lastLoggedDrawnFrameTraceId: Long = -1L
     private var lastReportedDrawnFrameId: Long = -1L
 
     init {
@@ -1768,44 +2189,45 @@ private class StereoEyeSurfaceView(
         boundEyeUiState = eyeUiState
         boundLifecycleOwner = lifecycleOwner
         lastLoggedFrameId = -1L
+        lastLoggedSubmittedFrameId = -1L
+        lastLoggedDrawnFrameTraceId = -1L
         lastReportedDrawnFrameId = -1L
         latestFrame.set(null)
         lastRenderedGeneration.set(0L)
         nextFrameGeneration.set(0L)
 
         collectorJob = lifecycleOwner.lifecycleScope.launch {
-            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                eyeUiState.collectLatest { eyeState ->
-                    val presenterReceivedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
-                    if ((eyeState.frameId ?: -1L) < lastReportedDrawnFrameId) {
-                        lastReportedDrawnFrameId = -1L
-                    }
-                    val nextFrame = PendingEyeSurfaceFrame(
-                        bitmap = eyeState.bitmap,
-                        experimentMode = drawExperimentMode,
-                        frameId = eyeState.frameId,
-                        receivedAtElapsedNanos = eyeState.receivedAtElapsedNanos,
-                        decodedAtElapsedNanos = eyeState.decodedAtElapsedNanos,
-                        frameStatePublishedAtElapsedNanos = eyeState.frameStatePublishedAtElapsedNanos,
-                        presenterReceivedAtElapsedNanos = presenterReceivedAtElapsedNanos,
-                        preDecodeQueueWaitNanos = eyeState.preDecodeQueueWaitNanos,
-                        decodeIdleGapNanos = eyeState.decodeIdleGapNanos,
-                        generation = nextFrameGeneration.incrementAndGet(),
-                    )
-                    val previousPendingFrame = latestFrame.getAndSet(nextFrame)
-                    val supersededPendingFrame = previousPendingFrame != null &&
-                        previousPendingFrame.generation > lastRenderedGeneration.get() &&
-                        previousPendingFrame.frameId != null &&
-                        previousPendingFrame.frameId != eyeState.frameId
-                    maybeReportEyePresenterReceived(
-                        eye = eye,
-                        eyeState = eyeState,
-                        presenterReceivedAtElapsedNanos = presenterReceivedAtElapsedNanos,
-                        supersededPendingFrame = supersededPendingFrame,
-                    )
-                    maybeLogEyeUpdate(eye, eyeState)
-                    requestRender()
+            eyeUiState.collectLatest { eyeState ->
+                val presenterReceivedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+                if ((eyeState.frameId ?: -1L) < lastReportedDrawnFrameId) {
+                    lastReportedDrawnFrameId = -1L
                 }
+                val nextFrame = PendingEyeSurfaceFrame(
+                    bitmap = eyeState.bitmap,
+                    experimentMode = drawExperimentMode,
+                    frameId = eyeState.frameId,
+                    receivedAtElapsedNanos = eyeState.receivedAtElapsedNanos,
+                    decodedAtElapsedNanos = eyeState.decodedAtElapsedNanos,
+                    frameStatePublishedAtElapsedNanos = eyeState.frameStatePublishedAtElapsedNanos,
+                    presenterReceivedAtElapsedNanos = presenterReceivedAtElapsedNanos,
+                    preDecodeQueueWaitNanos = eyeState.preDecodeQueueWaitNanos,
+                    decodeIdleGapNanos = eyeState.decodeIdleGapNanos,
+                    generation = nextFrameGeneration.incrementAndGet(),
+                )
+                val previousPendingFrame = latestFrame.getAndSet(nextFrame)
+                val supersededPendingFrame = previousPendingFrame != null &&
+                    previousPendingFrame.generation > lastRenderedGeneration.get() &&
+                    previousPendingFrame.frameId != null &&
+                    previousPendingFrame.frameId != eyeState.frameId
+                maybeReportEyePresenterReceived(
+                    eye = eye,
+                    eyeState = eyeState,
+                    presenterReceivedAtElapsedNanos = presenterReceivedAtElapsedNanos,
+                    supersededPendingFrame = supersededPendingFrame,
+                )
+                maybeLogEyeUpdate(eye, eyeState)
+                maybeLogRenderSubmission(eye, nextFrame)
+                requestRender()
             }
         }
     }
@@ -1813,6 +2235,7 @@ private class StereoEyeSurfaceView(
     override fun surfaceCreated(holder: SurfaceHolder) {
         surfaceReady.set(true)
         lastRenderedGeneration.set(0L)
+        logSurfaceState("surface created")
         clearSurface()
         requestRender()
     }
@@ -1825,11 +2248,13 @@ private class StereoEyeSurfaceView(
     ) {
         surfaceReady.set(true)
         lastRenderedGeneration.set(0L)
+        logSurfaceState("surface changed format=$format size=${width}x${height}")
         requestRender()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         surfaceReady.set(false)
+        logSurfaceState("surface destroyed")
     }
 
     override fun onDetachedFromWindow() {
@@ -1864,6 +2289,30 @@ private class StereoEyeSurfaceView(
             "${eye.title} panel active: frameId=$frameId bitmapId=$bitmapIdentityHash " +
                 "peerBitmapId=${eyeState.peerBitmapIdentityHash ?: -1} " +
                 "independentFrameData=${eyeState.independentFrameData}",
+        )
+    }
+
+    private fun maybeLogRenderSubmission(
+        eye: StereoEyePanel,
+        frame: PendingEyeSurfaceFrame,
+    ) {
+        val frameId = frame.frameId ?: return
+        if (
+            lastLoggedSubmittedFrameId >= 0L &&
+            frameId - lastLoggedSubmittedFrameId < EYE_RENDER_TRACE_LOG_INTERVAL_FRAMES
+        ) {
+            return
+        }
+        lastLoggedSubmittedFrameId = frameId
+        val bitmap = frame.bitmap
+        Log.i(
+            UI_LOG_TAG,
+            "${eye.title} render submit: frameId=$frameId generation=${frame.generation} " +
+                "bitmapId=${bitmap?.let(System::identityHashCode) ?: -1} " +
+                "bitmapSize=${bitmap?.width ?: -1}x${bitmap?.height ?: -1} " +
+                "surfaceReady=${surfaceReady.get()} shown=$isShown attached=$isAttachedToWindow " +
+                "windowVisibility=$windowVisibility alpha=$alpha view=${width}x${height} " +
+                "surfaceFrame=${holder.surfaceFrame.width()}x${holder.surfaceFrame.height()}",
         )
     }
 
@@ -1974,6 +2423,9 @@ private class StereoEyeSurfaceView(
         val canvas = lockSurfaceCanvas() ?: return false
         val lockCompletedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
         val frame = latestFrame.get()
+        val frameId = frame?.frameId
+        val canvasWidth = canvas.width
+        val canvasHeight = canvas.height
         var unlockStartedAtElapsedNanos = 0L
         var unlockCompletedAtElapsedNanos = 0L
         try {
@@ -1989,6 +2441,12 @@ private class StereoEyeSurfaceView(
         }
         if (frame != null) {
             lastRenderedGeneration.set(frame.generation)
+            maybeLogDrawPost(
+                frame = frame,
+                canvasWidth = canvasWidth,
+                canvasHeight = canvasHeight,
+                frameId = frameId,
+            )
             maybeReportFramePresented(
                 frame = frame,
                 lockStartedAtElapsedNanos = lockStartedAtElapsedNanos,
@@ -1999,6 +2457,31 @@ private class StereoEyeSurfaceView(
             )
         }
         return true
+    }
+
+    private fun maybeLogDrawPost(
+        frame: PendingEyeSurfaceFrame,
+        canvasWidth: Int,
+        canvasHeight: Int,
+        frameId: Long?,
+    ) {
+        val resolvedFrameId = frameId ?: return
+        if (
+            lastLoggedDrawnFrameTraceId >= 0L &&
+            resolvedFrameId - lastLoggedDrawnFrameTraceId < EYE_RENDER_TRACE_LOG_INTERVAL_FRAMES
+        ) {
+            return
+        }
+        lastLoggedDrawnFrameTraceId = resolvedFrameId
+        val bitmap = frame.bitmap
+        Log.i(
+            UI_LOG_TAG,
+            "${boundEye?.title ?: "Eye"} draw posted: frameId=$resolvedFrameId generation=${frame.generation} " +
+                "mode=${frame.experimentMode.wireValue} bitmapId=${bitmap?.let(System::identityHashCode) ?: -1} " +
+                "bitmapSize=${bitmap?.width ?: -1}x${bitmap?.height ?: -1} canvas=${canvasWidth}x${canvasHeight} " +
+                "shown=$isShown attached=$isAttachedToWindow windowVisibility=$windowVisibility " +
+                "alpha=$alpha surfaceFrame=${holder.surfaceFrame.width()}x${holder.surfaceFrame.height()}",
+        )
     }
 
     private fun drawFrameForExperiment(
@@ -2096,6 +2579,15 @@ private class StereoEyeSurfaceView(
             null
         }
     }
+
+    private fun logSurfaceState(event: String) {
+        Log.i(
+            UI_LOG_TAG,
+            "${boundEye?.title ?: "Eye"} $event: shown=$isShown attached=$isAttachedToWindow " +
+                "windowVisibility=$windowVisibility alpha=$alpha view=${width}x${height} " +
+                "surfaceFrame=${holder.surfaceFrame.width()}x${holder.surfaceFrame.height()}",
+        )
+    }
 }
 
 private fun computeQuarterTurnBitmapFitScale(
@@ -2112,5 +2604,166 @@ private fun computeQuarterTurnBitmapFitScale(
     return min(
         canvasWidth / rotatedWidth,
         canvasHeight / rotatedHeight,
+    )
+}
+
+private fun DrawScope.drawQuarterTurnComposeBitmap(
+    bitmap: androidx.compose.ui.graphics.ImageBitmap,
+) {
+    val fitScale = computeQuarterTurnBitmapFitScale(
+        bitmapWidth = bitmap.width,
+        bitmapHeight = bitmap.height,
+        canvasWidth = size.width.roundToInt(),
+        canvasHeight = size.height.roundToInt(),
+    )
+    val drawWidth = (bitmap.width * fitScale).roundToInt().coerceAtLeast(1)
+    val drawHeight = (bitmap.height * fitScale).roundToInt().coerceAtLeast(1)
+    withTransform({
+        translate(left = size.width * 0.5f, top = size.height * 0.5f)
+        rotate(degrees = EYE_DISPLAY_ROTATION_DEGREES)
+    }) {
+        drawImage(
+            image = bitmap,
+            dstOffset = IntOffset(
+                x = (-drawWidth * 0.5f).roundToInt(),
+                y = (-drawHeight * 0.5f).roundToInt(),
+            ),
+            dstSize = IntSize(drawWidth, drawHeight),
+        )
+    }
+}
+
+private fun DrawScope.drawComposeTestPattern() {
+    drawRect(color = Color(0xFF08101A))
+    drawRect(
+        color = Color(0xFF00C6FF),
+        topLeft = androidx.compose.ui.geometry.Offset.Zero,
+        size = size.copy(width = size.width * 0.36f),
+    )
+    drawRect(
+        color = Color(0xFF3CFFB4),
+        topLeft = androidx.compose.ui.geometry.Offset(x = size.width * 0.64f, y = 0f),
+        size = size.copy(width = size.width * 0.36f),
+    )
+    drawRect(
+        color = Color.White,
+        topLeft = androidx.compose.ui.geometry.Offset(x = size.width * 0.20f, y = size.height * 0.18f),
+        size = androidx.compose.ui.geometry.Size(
+            width = size.width * 0.60f,
+            height = size.height * 0.64f,
+        ),
+        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 4f),
+    )
+    drawLine(
+        color = Color.White,
+        start = androidx.compose.ui.geometry.Offset.Zero,
+        end = androidx.compose.ui.geometry.Offset(x = size.width, y = size.height),
+        strokeWidth = 4f,
+    )
+    drawLine(
+        color = Color.White,
+        start = androidx.compose.ui.geometry.Offset(x = 0f, y = size.height),
+        end = androidx.compose.ui.geometry.Offset(x = size.width, y = 0f),
+        strokeWidth = 4f,
+    )
+}
+
+private fun Modifier.traceLayoutNode(tag: String): Modifier {
+    return onGloballyPositioned { coordinates ->
+        val size = coordinates.size
+        val positionInRoot = coordinates.positionInRoot()
+        val positionInWindow = coordinates.positionInWindow()
+        Log.i(
+            UI_LOG_TAG,
+            "XR host layout: $tag attached=${coordinates.isAttached} " +
+                "size=${size.width}x${size.height} " +
+                "rootPos=${positionInRoot.x.traceFormat()},${positionInRoot.y.traceFormat()} " +
+                "windowPos=${positionInWindow.x.traceFormat()},${positionInWindow.y.traceFormat()}",
+        )
+    }
+}
+
+private fun Modifier.traceFirstDraw(tag: String): Modifier = composed {
+    val logged = remember { AtomicBoolean(false) }
+    drawWithContent {
+        if (logged.compareAndSet(false, true)) {
+            Log.i(
+                UI_LOG_TAG,
+                "XR host draw: $tag size=${size.width.traceFormat()}x${size.height.traceFormat()}",
+            )
+        }
+        drawContent()
+    }
+}
+
+private fun Float.traceFormat(): String {
+    return String.format(Locale.US, "%.1f", this)
+}
+
+private fun maybeLogComposeCanvasDraw(
+    eye: StereoEyePanel,
+    mode: PresenterExperimentMode,
+    drawSize: androidx.compose.ui.geometry.Size,
+    logged: AtomicBoolean,
+) {
+    if (!logged.compareAndSet(false, true)) {
+        return
+    }
+    Log.i(
+        UI_LOG_TAG,
+        "${eye.title} compose canvas draw: mode=${mode.wireValue} " +
+            "size=${drawSize.width.traceFormat()}x${drawSize.height.traceFormat()}",
+    )
+}
+
+private data class BitmapContentProbe(
+    val nonBlank: Boolean,
+    val distinctSamples: Int,
+    val maxComponent: Int,
+    val samples: String,
+) {
+    val summary: String
+        get() = "nonBlank=$nonBlank distinct=$distinctSamples max=$maxComponent samples=$samples"
+}
+
+private fun probeBitmapContent(bitmap: Bitmap): BitmapContentProbe {
+    if (bitmap.width <= 0 || bitmap.height <= 0 || bitmap.isRecycled) {
+        return BitmapContentProbe(
+            nonBlank = false,
+            distinctSamples = 0,
+            maxComponent = 0,
+            samples = "invalid",
+        )
+    }
+    val samplePoints = listOf(
+        0.10f to 0.10f,
+        0.50f to 0.10f,
+        0.90f to 0.10f,
+        0.50f to 0.50f,
+        0.10f to 0.90f,
+        0.50f to 0.90f,
+        0.90f to 0.90f,
+    )
+    val sampledColors = samplePoints.map { (xFraction, yFraction) ->
+        val x = ((bitmap.width - 1) * xFraction).roundToInt().coerceIn(0, bitmap.width - 1)
+        val y = ((bitmap.height - 1) * yFraction).roundToInt().coerceIn(0, bitmap.height - 1)
+        runCatching { bitmap.getPixel(x, y) }.getOrDefault(0)
+    }
+    val distinctSamples = sampledColors.distinct().size
+    val maxComponent = sampledColors.maxOfOrNull { color ->
+        maxOf(
+            AndroidColor.alpha(color),
+            AndroidColor.red(color),
+            AndroidColor.green(color),
+            AndroidColor.blue(color),
+        )
+    } ?: 0
+    return BitmapContentProbe(
+        nonBlank = distinctSamples > 1 || maxComponent > 24,
+        distinctSamples = distinctSamples,
+        maxComponent = maxComponent,
+        samples = sampledColors.joinToString(separator = ",") { color ->
+            String.format(Locale.US, "#%08X", color)
+        },
     )
 }

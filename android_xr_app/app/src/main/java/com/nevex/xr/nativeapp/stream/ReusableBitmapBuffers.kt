@@ -13,6 +13,7 @@ internal data class BitmapDecodeResult(
 
 internal class ReusableBitmapBuffers(
     private val bufferCount: Int = 3,
+    private val reuseEnabled: Boolean = true,
 ) {
     private val buffers = arrayOfNulls<Bitmap>(bufferCount)
     private var nextIndex = 0
@@ -27,8 +28,12 @@ internal class ReusableBitmapBuffers(
         length: Int,
     ): BitmapDecodeResult {
         decodeCount.incrementAndGet()
-        val reusableBitmap = buffers[nextIndex]
-            ?.takeIf { bitmap -> bitmap.isMutable && !bitmap.isRecycled }
+        val reusableBitmap = if (reuseEnabled) {
+            buffers[nextIndex]
+                ?.takeIf { bitmap -> bitmap.isMutable && !bitmap.isRecycled }
+        } else {
+            null
+        }
         if (reusableBitmap != null) {
             reuseAttemptCount.incrementAndGet()
         }
