@@ -96,6 +96,12 @@ export class CameraSnapshotFrameProvider {
     return { handled: false };
   }
 
+  resetPreviewBacklog(options = {}) {
+    if (typeof this.backend.resetPreviewBacklog === "function") {
+      this.backend.resetPreviewBacklog(options);
+    }
+  }
+
   async getNextStereoFrame() {
     if (this.status.state !== "running") {
       throw new Error(
@@ -191,6 +197,27 @@ export class CameraSnapshotFrameProvider {
           replayTimingOffsetMs: backendStatus.replayTimingOffsetMs,
           replayNominalLoopDurationMs: backendStatus.replayNominalLoopDurationMs,
           replayScaledLoopDurationMs: backendStatus.replayScaledLoopDurationMs,
+          previewMaxPendingFrames: backendStatus.previewMaxPendingFrames,
+          previewLatestFrameId: backendStatus.previewLatestFrameId,
+          previewLastAvailableFrameId: backendStatus.previewLastAvailableFrameId,
+          previewLastConsumedFrameId: backendStatus.previewLastConsumedFrameId,
+          previewPendingFrameWaiterCount:
+            backendStatus.previewPendingFrameWaiterCount,
+          previewSupersededFrameDropCount:
+            backendStatus.previewSupersededFrameDropCount,
+          previewCaptureTransport: backendStatus.previewCaptureTransport,
+          previewFallbackActive: backendStatus.previewFallbackActive,
+          previewLiveSourceKind: backendStatus.previewLiveSourceKind,
+          previewOutputWidth: backendStatus.previewOutputWidth,
+          previewOutputHeight: backendStatus.previewOutputHeight,
+          previewJpegQuality: backendStatus.previewJpegQuality,
+          previewLowLatencyMode: backendStatus.previewLowLatencyMode,
+          previewSingleEyeMode: backendStatus.previewSingleEyeMode,
+          previewRequireFreshFrames: backendStatus.previewRequireFreshFrames,
+          previewLatestSourceTimestampMs:
+            backendStatus.previewLatestSourceTimestampMs,
+          previewLatestSourceAgeAtSenderMs:
+            backendStatus.previewLatestSourceAgeAtSenderMs,
           ...(capturedPair.extras ?? {}),
         },
         left: capturedPair.left,
@@ -268,6 +295,24 @@ function mapBackendTelemetryToProviderStatus(
     replayNominalLoopDurationMs: backendStatus.replayNominalLoopDurationMs,
     replayScaledLoopDurationMs: backendStatus.replayScaledLoopDurationMs,
     recentCaptureEvents: backendStatus.recentCaptureEvents,
+    previewMaxPendingFrames: backendStatus.previewMaxPendingFrames,
+    previewLatestFrameId: backendStatus.previewLatestFrameId,
+    previewLastAvailableFrameId: backendStatus.previewLastAvailableFrameId,
+    previewLastConsumedFrameId: backendStatus.previewLastConsumedFrameId,
+    previewPendingFrameWaiterCount: backendStatus.previewPendingFrameWaiterCount,
+    previewSupersededFrameDropCount: backendStatus.previewSupersededFrameDropCount,
+    previewCaptureTransport: backendStatus.previewCaptureTransport,
+    previewFallbackActive: backendStatus.previewFallbackActive,
+    previewLiveSourceKind: backendStatus.previewLiveSourceKind,
+    previewOutputWidth: backendStatus.previewOutputWidth,
+    previewOutputHeight: backendStatus.previewOutputHeight,
+    previewJpegQuality: backendStatus.previewJpegQuality,
+    previewLowLatencyMode: backendStatus.previewLowLatencyMode,
+    previewSingleEyeMode: backendStatus.previewSingleEyeMode,
+    previewRequireFreshFrames: backendStatus.previewRequireFreshFrames,
+    previewLatestSourceTimestampMs: backendStatus.previewLatestSourceTimestampMs,
+    previewLatestSourceAgeAtSenderMs:
+      backendStatus.previewLatestSourceAgeAtSenderMs,
     bridgeMode: backendStatus.bridgeMode,
     frameSourceMode: backendStatus.frameSourceMode,
     frameSourceName: backendStatus.frameSourceName,

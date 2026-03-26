@@ -40,6 +40,20 @@ const DEFAULT_PREVIEW_BRIDGE_PROBE_TARGET_FRAMES = 600;
 const PREVIEW_PUBLISHER_STREAM_HEADER_SIZE_BYTES = 10;
 const PREVIEW_PUBLISHER_STREAM_HEADER_PREVIEW_BYTES = 16;
 const PREVIEW_PUBLISHER_STARTUP_STDERR_PREVIEW_CHARS = 240;
+const JETSON_PREVIEW_MAX_PENDING_FRAMES = 1;
+const JETSON_PREVIEW_DROP_LOG_INTERVAL_MS = 1000;
+const JETSON_PREVIEW_LAST_FRAME_MAX_AGE_MS = 500;
+const JETSON_PREVIEW_SOURCE_STALE_MAX_AGE_MS = 1000;
+const JETSON_PREVIEW_FRESHNESS_LOG_INTERVAL_MS = 1000;
+const REQUIRE_FRESH_FRAMES_ENV_VAR = "NEVEX_XR_REQUIRE_FRESH_FRAMES";
+const JETSON_PREVIEW_REQUIRED_FRESH_LAST_FRAME_MAX_AGE_MS = 250;
+const JETSON_PREVIEW_REQUIRED_FRESH_SOURCE_MAX_AGE_MS = 250;
+const JETSON_PREVIEW_REQUIRED_FRESH_REPEAT_LIMIT = 6;
+const LOW_LATENCY_MODE_ENV_VAR = "NEVEX_XR_LOW_LATENCY_MODE";
+const SINGLE_EYE_MODE_ENV_VAR = "NEVEX_XR_SINGLE_EYE_MODE";
+const PREVIEW_SINGLE_EYE_ENV_VAR = "NEVEX_XR_PREVIEW_SINGLE_EYE";
+const FORCE_MAX_FPS_ENV_VAR = "NEVEX_XR_FORCE_MAX_FPS";
+const LOW_LATENCY_DEFAULT_FPS_CAP = 30;
 const STARTUP_PREFLIGHT_CACHE = new Map();
 
 const HANDLED_SESSION_ACTIONS = new Set([
@@ -153,6 +167,18 @@ export class JetsonRuntimeCaptureBackend {
     this.lastArtifactSummary = undefined;
     this.lastPreviewFramePair = undefined;
     this.previewPublisher = createInitialPreviewPublisherState();
+    this.requireFreshFrames = envVarEnabled(REQUIRE_FRESH_FRAMES_ENV_VAR);
+    this.previewFreshness = {
+      lastImageSignature: undefined,
+      lastPreviewFrameId: undefined,
+      lastSourceTimestampMs: undefined,
+      lastAdvanceLogAtMs: undefined,
+      lastRepeatLogAtMs: undefined,
+      repeatCount: 0,
+      hardStopActive: false,
+      lastHardStopReason: undefined,
+      awaitingPostControlFreshStart: false,
+    };
     this.recordingState = {
       active: false,
       outputPath: undefined,
@@ -265,6 +291,25 @@ export class JetsonRuntimeCaptureBackend {
       frameSourceName: previewEnabled
         ? "jetson_runtime_preview"
         : "jetson_runtime_bridge",
+      previewMaxPendingFrames: JETSON_PREVIEW_MAX_PENDING_FRAMES,
+      previewLatestFrameId: this.previewPublisher.latestFrameId,
+      previewLastAvailableFrameId: this.previewPublisher.lastAvailableFrameId,
+      previewLastConsumedFrameId: this.previewPublisher.lastConsumedFrameId,
+      previewPendingFrameWaiterCount: this.previewPublisher.pendingFrameWaiters.length,
+      previewSupersededFrameDropCount:
+        this.previewPublisher.supersededFrameDropCount,
+      previewCaptureTransport: this.previewPublisher.captureTransport,
+      previewFallbackActive: this.previewPublisher.fallbackActive,
+      previewLiveSourceKind: this.previewPublisher.liveSourceKind,
+      previewOutputWidth: this.previewPublisher.previewOutputWidth,
+      previewOutputHeight: this.previewPublisher.previewOutputHeight,
+      previewJpegQuality: this.previewPublisher.previewJpegQuality,
+      previewLowLatencyMode: this.previewPublisher.lowLatencyMode,
+      previewSingleEyeMode: this.previewPublisher.singleEyeMode,
+      previewRequireFreshFrames: this.requireFreshFrames,
+      previewLatestSourceTimestampMs: this.previewPublisher.latestSourceTimestampMs,
+      previewLatestSourceAgeAtSenderMs:
+        this.previewPublisher.latestSourceAgeAtSenderMs,
       runtimeProfileName: activeProfile?.name,
       runtimeProfileType: activeProfile?.profile_type,
       runtimeProfileDescription: activeProfile?.description,
@@ -331,6 +376,12 @@ export class JetsonRuntimeCaptureBackend {
   async start() {
     if (this.isRunning) {
       return;
+    }
+
+    if (this.options.jetsonPreviewEnabled && this.requireFreshFrames) {
+      console.warn(
+        `[sender-preview-freshness] JETSON REQUIRE FRESH FRAMES enabled env=${REQUIRE_FRESH_FRAMES_ENV_VAR} source_age_max_ms=${JETSON_PREVIEW_REQUIRED_FRESH_SOURCE_MAX_AGE_MS} latest_frame_age_max_ms=${JETSON_PREVIEW_REQUIRED_FRESH_LAST_FRAME_MAX_AGE_MS} repeat_limit=${JETSON_PREVIEW_REQUIRED_FRESH_REPEAT_LIMIT}`,
+      );
     }
 
     this.previewPublisher = createInitialPreviewPublisherState();
@@ -432,6 +483,34 @@ export class JetsonRuntimeCaptureBackend {
     return this.status;
   }
 
+  resetPreviewBacklog(options = {}) {
+    if (!this.options.jetsonPreviewEnabled) {
+      return;
+    }
+
+    this.previewPublisher.latestFramePayload = undefined;
+    this.previewPublisher.latestSourceTimestampMs = undefined;
+    this.previewPublisher.latestSourceTimestampLabel = undefined;
+    this.previewPublisher.latestSourceAgeAtSenderMs = undefined;
+    this.previewPublisher.lastConsumedFrameId = Math.max(
+      this.previewPublisher.lastConsumedFrameId ?? 0,
+      this.previewPublisher.latestFrameId ?? 0,
+    );
+    if (
+      typeof options.reason === "string" &&
+      (options.reason === "control_change" || options.reason === "gain_change")
+    ) {
+      this.previewFreshness.awaitingPostControlFreshStart = true;
+    }
+    if (typeof options.reason === "string" && options.reason.length > 0) {
+      console.warn(
+        `[sender-preview-latency] reset preview backlog reason=${options.reason} preview_frame_id=${
+          options.previewFrameId ?? "-"
+        } capture_ts_ms=${options.captureTsMs ?? "-"}`,
+      );
+    }
+  }
+
   async captureStereoPair() {
     if (!this.options.jetsonPreviewEnabled) {
       throw new Error(
@@ -487,6 +566,14 @@ export class JetsonRuntimeCaptureBackend {
       return this.handleSettingsPatch(command.payload?.changes ?? {});
     }
 
+    if (command?.type === "operator_control_command") {
+      return this.handleOperatorControlCommand(command.payload);
+    }
+
+    if (command?.type === "operator_snapshot_command") {
+      return this.handleOperatorSnapshotCommand();
+    }
+
     if (command?.type === "session_command") {
       return this.handleSessionCommand(command.payload ?? {});
     }
@@ -509,6 +596,56 @@ export class JetsonRuntimeCaptureBackend {
       handled: true,
       refreshCapabilities: false,
       statusText: this.status.detailText,
+    };
+  }
+
+  async handleOperatorControlCommand(payload) {
+    const changes =
+      payload === undefined
+        ? {}
+        : ensureObjectPayload(payload, "operator control payload");
+    const previewCommand = {
+      type: "control",
+    };
+
+    if (changes.mode !== undefined) {
+      previewCommand.mode = changes.mode;
+    }
+    if (changes.brightness !== undefined) {
+      previewCommand.brightness = changes.brightness;
+    }
+    if (changes.gain !== undefined) {
+      previewCommand.gain = changes.gain;
+    }
+    if (changes.edge_threshold !== undefined) {
+      previewCommand.edge_threshold = changes.edge_threshold;
+    }
+
+    await this.executePreviewPublisherLiveCommand(previewCommand, {
+      logLabel: "control",
+    });
+
+    return {
+      handled: true,
+      refreshCapabilities: false,
+      statusText: "Jetson operator controls forwarded to preview publisher.",
+    };
+  }
+
+  async handleOperatorSnapshotCommand() {
+    await this.executePreviewPublisherLiveCommand(
+      {
+        type: "snapshot",
+      },
+      {
+        logLabel: "snapshot",
+      },
+    );
+
+    return {
+      handled: true,
+      refreshCapabilities: false,
+      statusText: "Jetson live snapshot requested.",
     };
   }
 
@@ -1098,6 +1235,80 @@ export class JetsonRuntimeCaptureBackend {
     return result;
   }
 
+  async executePreviewPublisherLiveCommand(command, options = {}) {
+    if (!this.options.jetsonPreviewEnabled) {
+      throw new Error("Jetson preview publisher live control path is disabled.");
+    }
+
+    const child = this.previewPublisher.child;
+    const stdin = child?.stdin;
+    if (
+      !child ||
+      !stdin ||
+      stdin.destroyed === true ||
+      stdin.writableEnded === true
+    ) {
+      throw new Error("Jetson preview publisher is not running.");
+    }
+
+    const serializedCommand = `${JSON.stringify(command)}\n`;
+    const logLabel =
+      typeof options.logLabel === "string" && options.logLabel.length > 0
+        ? options.logLabel
+        : command?.type ?? "unknown";
+
+    await new Promise((resolve, reject) => {
+      let settled = false;
+
+      const settleResolve = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        stdin.off("error", handleWriteError);
+        resolve();
+      };
+
+      const settleReject = (error) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        stdin.off("error", handleWriteError);
+        reject(error);
+      };
+
+      const handleWriteError = (error) => {
+        settleReject(error instanceof Error ? error : new Error(String(error)));
+      };
+
+      stdin.once("error", handleWriteError);
+      stdin.write(serializedCommand, "utf8", (error) => {
+        if (error) {
+          settleReject(error);
+          return;
+        }
+        settleResolve();
+      });
+    }).then(
+      () => {
+        console.log(
+          `JETSON CONTROL FORWARDED TO PREVIEW type=${logLabel} bytes=${Buffer.byteLength(
+            serializedCommand,
+            "utf8",
+          )}`,
+        );
+      },
+      (error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(
+          `JETSON CONTROL FORWARD FAILED type=${logLabel} error=${message}`,
+        );
+        throw error;
+      },
+    );
+  }
+
   async startPreviewPublisher(options = {}) {
     if (!this.options.jetsonPreviewEnabled || this.recordingState.active) {
       return;
@@ -1121,8 +1332,8 @@ export class JetsonRuntimeCaptureBackend {
     ];
     const child = this.spawnImpl(this.options.jetsonRuntimePythonBin, args, {
       cwd: this.options.jetsonRuntimeWorkingDirectory,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: process.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: buildPreviewPublisherChildEnv(),
     });
     if (!child || typeof child !== "object") {
       throw new Error("Failed to start the Jetson preview publisher process.");
@@ -1178,6 +1389,18 @@ export class JetsonRuntimeCaptureBackend {
       startupFirstParsedStatusText: undefined,
       startupFirstStderrAtMs: undefined,
       startupStderrBytesReceived: 0,
+      stderrRelayCarryover: "",
+    };
+    this.previewFreshness = {
+      ...this.previewFreshness,
+      lastImageSignature: undefined,
+      lastPreviewFrameId: undefined,
+      lastSourceTimestampMs: undefined,
+      lastAdvanceLogAtMs: undefined,
+      lastRepeatLogAtMs: undefined,
+      repeatCount: 0,
+      hardStopActive: false,
+      lastHardStopReason: undefined,
     };
     this.updateStatus({
       state: "running",
@@ -1199,6 +1422,7 @@ export class JetsonRuntimeCaptureBackend {
       child.stderr.on("data", (chunk) => {
         this.recordPreviewPublisherStderrChunk(chunk);
         this.previewPublisher.stderrBuffer += chunk;
+        this.relayPreviewPublisherDiagnosticStderr(chunk);
       });
     }
     child.once("error", (error) => {
@@ -1355,10 +1579,277 @@ export class JetsonRuntimeCaptureBackend {
     return true;
   }
 
+  resolvePreviewPayloadSourceTiming(framePayload) {
+    if (!framePayload || typeof framePayload !== "object") {
+      return {
+        sourceTimestampMs: undefined,
+        sourceTimestampLabel: undefined,
+        sourceAgeAtSenderMs: undefined,
+        senderReceivedAtMs: undefined,
+      };
+    }
+
+    const senderReceivedAtMs =
+      typeof framePayload.sender_received_at_ms === "number" &&
+      Number.isFinite(framePayload.sender_received_at_ms)
+        ? Math.max(0, Math.round(framePayload.sender_received_at_ms))
+        : undefined;
+
+    const sourceCandidates = [
+      ["capture_ts_ms", framePayload.capture_ts_ms],
+      ["capture_pts_ms", framePayload.capture_pts_ms],
+      ["preview_received_ms", framePayload.preview_received_ms],
+      ["timestamp_ms", framePayload.timestamp_ms],
+      ["left.captured_at", framePayload.left?.captured_at],
+      ["right.captured_at", framePayload.right?.captured_at],
+      ["left.received_at_ms", framePayload.left?.received_at_ms],
+      ["right.received_at_ms", framePayload.right?.received_at_ms],
+    ];
+
+    let sourceTimestampMs;
+    let sourceTimestampLabel;
+    for (const [label, value] of sourceCandidates) {
+      if (typeof value === "number" && Number.isFinite(value)) {
+        sourceTimestampMs = Math.max(0, Math.round(value));
+        sourceTimestampLabel = label;
+        break;
+      }
+    }
+
+    const sourceAgeAtSenderMs =
+      typeof senderReceivedAtMs === "number" &&
+      typeof sourceTimestampMs === "number" &&
+      senderReceivedAtMs >= sourceTimestampMs
+        ? Math.max(0, senderReceivedAtMs - sourceTimestampMs)
+        : undefined;
+
+    return {
+      sourceTimestampMs,
+      sourceTimestampLabel,
+      sourceAgeAtSenderMs,
+      senderReceivedAtMs,
+    };
+  }
+
+  resolvePreviewFreshnessPolicy() {
+    if (this.requireFreshFrames) {
+      return {
+        maxLatestFrameAgeMs: JETSON_PREVIEW_REQUIRED_FRESH_LAST_FRAME_MAX_AGE_MS,
+        maxSourceAgeMs: JETSON_PREVIEW_REQUIRED_FRESH_SOURCE_MAX_AGE_MS,
+        repeatLimit: JETSON_PREVIEW_REQUIRED_FRESH_REPEAT_LIMIT,
+      };
+    }
+
+    return {
+      maxLatestFrameAgeMs: JETSON_PREVIEW_LAST_FRAME_MAX_AGE_MS,
+      maxSourceAgeMs: JETSON_PREVIEW_SOURCE_STALE_MAX_AGE_MS,
+      repeatLimit: Number.POSITIVE_INFINITY,
+    };
+  }
+
+  dropRejectedPreviewFrame(frameId) {
+    if (typeof frameId === "number" && Number.isFinite(frameId)) {
+      this.previewPublisher.lastConsumedFrameId = Math.max(
+        this.previewPublisher.lastConsumedFrameId ?? 0,
+        Math.max(0, Math.round(frameId)),
+      );
+    }
+    this.previewPublisher.latestFramePayload = undefined;
+    this.previewPublisher.latestSourceTimestampMs = undefined;
+    this.previewPublisher.latestSourceTimestampLabel = undefined;
+    this.previewPublisher.latestSourceAgeAtSenderMs = undefined;
+  }
+
+  maybeExpirePreviewFramePayload(framePayload, frameId) {
+    const {
+      sourceTimestampMs,
+      sourceTimestampLabel,
+      sourceAgeAtSenderMs,
+      senderReceivedAtMs,
+    } = this.resolvePreviewPayloadSourceTiming(framePayload);
+    const nowMs = this.nowFn();
+    const latestFrameAgeMs =
+      typeof senderReceivedAtMs === "number" && nowMs >= senderReceivedAtMs
+        ? Math.max(0, nowMs - senderReceivedAtMs)
+        : undefined;
+    const freshnessPolicy = this.resolvePreviewFreshnessPolicy();
+
+    let reason;
+    if (
+      typeof sourceAgeAtSenderMs === "number" &&
+      sourceAgeAtSenderMs >= freshnessPolicy.maxSourceAgeMs
+    ) {
+      reason = "source_age";
+    } else if (
+      typeof latestFrameAgeMs === "number" &&
+      latestFrameAgeMs >= freshnessPolicy.maxLatestFrameAgeMs
+    ) {
+      reason = "latest_age";
+    }
+
+    if (!reason) {
+      return false;
+    }
+
+    this.dropRejectedPreviewFrame(frameId);
+    this.previewFreshness.hardStopActive = true;
+    this.previewFreshness.lastHardStopReason = reason;
+    console.warn(
+      `[sender-preview-freshness] JETSON LAST FRAME EXPIRED reason=${reason} preview_frame_id=${
+        frameId ?? "-"
+      } latest_frame_age_ms=${latestFrameAgeMs ?? "-"} source_age_at_sender_ms=${
+        sourceAgeAtSenderMs ?? "-"
+      } source_ts_ms=${sourceTimestampMs ?? "-"} source_ts_label=${
+        sourceTimestampLabel ?? "-"
+      } require_fresh_frames=${this.requireFreshFrames ? "yes" : "no"}`,
+    );
+    console.warn(
+      `[sender-preview-freshness] JETSON PREVIEW STALL hard_stop reason=${reason} preview_frame_id=${
+        frameId ?? "-"
+      }`,
+    );
+    return true;
+  }
+
+  maybeRejectRepeatedPreviewFrame(framePayload, previewFramePair, frameId, source) {
+    if (!this.requireFreshFrames) {
+      return false;
+    }
+
+    const imageSignature = computePreviewPairSignature(previewFramePair);
+    const previousSignature = this.previewFreshness.lastImageSignature;
+    if (previousSignature !== imageSignature) {
+      return false;
+    }
+
+    const nextRepeatCount = (this.previewFreshness.repeatCount ?? 0) + 1;
+    if (nextRepeatCount < JETSON_PREVIEW_REQUIRED_FRESH_REPEAT_LIMIT) {
+      return false;
+    }
+
+    const { sourceTimestampMs, sourceTimestampLabel, sourceAgeAtSenderMs } =
+      this.resolvePreviewPayloadSourceTiming(framePayload);
+    this.previewFreshness.repeatCount = nextRepeatCount;
+    this.previewFreshness.hardStopActive = true;
+    this.previewFreshness.lastHardStopReason = "repeat_window";
+    this.dropRejectedPreviewFrame(frameId);
+    console.warn(
+      `[sender-preview-freshness] JETSON PREVIEW REPEAT hard_reject preview_frame_id=${
+        frameId ?? "-"
+      } image_sig=${imageSignature} repeat_count=${nextRepeatCount} repeat_limit=${JETSON_PREVIEW_REQUIRED_FRESH_REPEAT_LIMIT} source_ts_ms=${
+        sourceTimestampMs ?? "-"
+      } source_ts_label=${sourceTimestampLabel ?? "-"} source_age_at_sender_ms=${
+        sourceAgeAtSenderMs ?? "-"
+      } source=${source}`,
+    );
+    console.warn(
+      `[sender-preview-freshness] JETSON PREVIEW STALL hard_stop reason=repeat_window preview_frame_id=${
+        frameId ?? "-"
+      }`,
+    );
+    return true;
+  }
+
+  noteAcceptedFreshPreviewFrame(framePayload, previewFramePair, frameId, source) {
+    const {
+      sourceTimestampMs,
+      sourceTimestampLabel,
+      sourceAgeAtSenderMs,
+      senderReceivedAtMs,
+    } = this.resolvePreviewPayloadSourceTiming(framePayload);
+    const imageSignature = computePreviewPairSignature(previewFramePair);
+    const previousSignature = this.previewFreshness.lastImageSignature;
+    const previousSourceTimestampMs = this.previewFreshness.lastSourceTimestampMs;
+    const signatureRepeated = previousSignature === imageSignature;
+    const sourceTimestampAdvanced =
+      typeof sourceTimestampMs === "number" &&
+      typeof previousSourceTimestampMs === "number"
+        ? sourceTimestampMs > previousSourceTimestampMs
+        : undefined;
+    const nowMs = this.nowFn();
+
+    if (signatureRepeated) {
+      this.previewFreshness.repeatCount += 1;
+      if (
+        this.previewFreshness.lastRepeatLogAtMs === undefined ||
+        nowMs - this.previewFreshness.lastRepeatLogAtMs >=
+          JETSON_PREVIEW_FRESHNESS_LOG_INTERVAL_MS
+      ) {
+        this.previewFreshness.lastRepeatLogAtMs = nowMs;
+        console.warn(
+          `[sender-preview-freshness] JETSON PREVIEW REPEAT detected preview_frame_id=${
+            frameId ?? "-"
+          } previous_preview_frame_id=${
+            this.previewFreshness.lastPreviewFrameId ?? "-"
+          } image_sig=${imageSignature} repeat_count=${
+            this.previewFreshness.repeatCount
+          } source_ts_ms=${sourceTimestampMs ?? "-"} source_ts_advanced=${
+            sourceTimestampAdvanced === undefined
+              ? "-"
+              : sourceTimestampAdvanced
+                ? "yes"
+                : "no"
+          } source_age_at_sender_ms=${sourceAgeAtSenderMs ?? "-"} source=${source}`,
+        );
+      }
+    } else {
+      this.previewFreshness.repeatCount = 0;
+      if (
+        this.previewFreshness.lastAdvanceLogAtMs === undefined ||
+        nowMs - this.previewFreshness.lastAdvanceLogAtMs >=
+          JETSON_PREVIEW_FRESHNESS_LOG_INTERVAL_MS
+      ) {
+        this.previewFreshness.lastAdvanceLogAtMs = nowMs;
+        console.log(
+          `[sender-preview-freshness] JETSON PREVIEW ADVANCE preview_frame_id=${
+            frameId ?? "-"
+          } image_sig=${imageSignature} source_ts_ms=${
+            sourceTimestampMs ?? "-"
+          } source_ts_label=${sourceTimestampLabel ?? "-"} source_age_at_sender_ms=${
+            sourceAgeAtSenderMs ?? "-"
+          } sender_received_at_ms=${senderReceivedAtMs ?? "-"} source=${source}`,
+        );
+      }
+    }
+
+    if (this.previewFreshness.hardStopActive) {
+      console.log(
+        `[sender-preview-freshness] JETSON PREVIEW RECOVERY resumed preview_frame_id=${
+          frameId ?? "-"
+        } reason=${this.previewFreshness.lastHardStopReason ?? "-"} source_age_at_sender_ms=${
+          sourceAgeAtSenderMs ?? "-"
+        }`,
+      );
+      this.previewFreshness.hardStopActive = false;
+      this.previewFreshness.lastHardStopReason = undefined;
+    }
+    if (this.previewFreshness.awaitingPostControlFreshStart) {
+      console.log(
+        `[sender-preview-freshness] JETSON POST-CONTROL FRESH START preview_frame_id=${
+          frameId ?? "-"
+        } source_age_at_sender_ms=${sourceAgeAtSenderMs ?? "-"} image_sig=${imageSignature}`,
+      );
+      this.previewFreshness.awaitingPostControlFreshStart = false;
+    }
+
+    this.previewFreshness.lastImageSignature = imageSignature;
+    this.previewFreshness.lastPreviewFrameId = frameId;
+    this.previewFreshness.lastSourceTimestampMs = sourceTimestampMs;
+  }
+
   consumeLatestPreviewFramePair() {
     if (
       this.previewPublisher.latestFramePayload === undefined ||
       this.previewPublisher.latestFrameId <= this.previewPublisher.lastConsumedFrameId
+    ) {
+      return undefined;
+    }
+
+    if (
+      this.maybeExpirePreviewFramePayload(
+        this.previewPublisher.latestFramePayload,
+        this.previewPublisher.latestFrameId,
+      )
     ) {
       return undefined;
     }
@@ -1377,7 +1868,23 @@ export class JetsonRuntimeCaptureBackend {
       }
       throw error;
     }
+    if (
+      this.maybeRejectRepeatedPreviewFrame(
+        this.previewPublisher.latestFramePayload,
+        previewFramePair,
+        this.previewPublisher.latestFrameId,
+        "latest",
+      )
+    ) {
+      return undefined;
+    }
     this.previewPublisher.lastConsumedFrameId = this.previewPublisher.latestFrameId;
+    this.noteAcceptedFreshPreviewFrame(
+      this.previewPublisher.latestFramePayload,
+      previewFramePair,
+      this.previewPublisher.latestFrameId,
+      "latest",
+    );
     this.previewBridgeProbe?.recordConsumedFrame({
       frameId: this.previewPublisher.latestFrameId,
       consumedAtMs: this.nowFn(),
@@ -1428,14 +1935,53 @@ export class JetsonRuntimeCaptureBackend {
 
       const waiter = {
         resolve: (framePayload, frameId) => {
+          if (this.maybeExpirePreviewFramePayload(framePayload, frameId)) {
+            if (this.isRunning && !this.recordingState.active) {
+              this.previewPublisher.pendingFrameWaiters.push(waiter);
+              return;
+            }
+            clearTimeout(stallTimer);
+            reject(new Error("Jetson preview frame expired before consumption."));
+            return;
+          }
           try {
             const previewFramePair = createPreviewFramePairFromPayload(framePayload, {
               sharedMemoryTransport: this.previewPublisher.sharedMemoryTransport,
             });
+            if (
+              this.maybeRejectRepeatedPreviewFrame(
+                framePayload,
+                previewFramePair,
+                typeof frameId === "number" && Number.isFinite(frameId)
+                  ? frameId
+                  : undefined,
+                "waiter",
+              )
+            ) {
+              if (this.isRunning && !this.recordingState.active) {
+                this.previewPublisher.pendingFrameWaiters.push(waiter);
+                return;
+              }
+              clearTimeout(stallTimer);
+              reject(
+                new Error(
+                  "Jetson preview frame rejected because fresh-frame mode detected stale repeated imagery.",
+                ),
+              );
+              return;
+            }
             if (typeof frameId === "number" && Number.isFinite(frameId)) {
               this.previewPublisher.lastConsumedFrameId = frameId;
             }
             clearTimeout(stallTimer);
+            this.noteAcceptedFreshPreviewFrame(
+              framePayload,
+              previewFramePair,
+              typeof frameId === "number" && Number.isFinite(frameId)
+                ? frameId
+                : undefined,
+              "waiter",
+            );
             this.previewBridgeProbe?.recordConsumedFrame({
               frameId:
                 typeof framePayload?.frame_id === "number" &&
@@ -1512,6 +2058,41 @@ export class JetsonRuntimeCaptureBackend {
     }
 
     if (event.event_type === "preview_status") {
+      this.previewPublisher.captureTransport =
+        typeof event.capture_transport === "string" && event.capture_transport.length > 0
+          ? event.capture_transport
+          : this.previewPublisher.captureTransport;
+      this.previewPublisher.fallbackActive =
+        typeof event.fallback_active === "boolean"
+          ? event.fallback_active
+          : this.previewPublisher.fallbackActive;
+      this.previewPublisher.liveSourceKind =
+        typeof event.live_source_kind === "string" && event.live_source_kind.length > 0
+          ? event.live_source_kind
+          : this.previewPublisher.liveSourceKind;
+      this.previewPublisher.previewOutputWidth =
+        typeof event.preview_output_width === "number" &&
+        Number.isFinite(event.preview_output_width)
+          ? Math.max(0, Math.round(event.preview_output_width))
+          : this.previewPublisher.previewOutputWidth;
+      this.previewPublisher.previewOutputHeight =
+        typeof event.preview_output_height === "number" &&
+        Number.isFinite(event.preview_output_height)
+          ? Math.max(0, Math.round(event.preview_output_height))
+          : this.previewPublisher.previewOutputHeight;
+      this.previewPublisher.previewJpegQuality =
+        typeof event.preview_jpeg_quality === "number" &&
+        Number.isFinite(event.preview_jpeg_quality)
+          ? Math.max(0, Math.round(event.preview_jpeg_quality))
+          : this.previewPublisher.previewJpegQuality;
+      this.previewPublisher.lowLatencyMode =
+        typeof event.low_latency_mode === "boolean"
+          ? event.low_latency_mode
+          : this.previewPublisher.lowLatencyMode;
+      this.previewPublisher.singleEyeMode =
+        typeof event.single_eye_mode === "string" && event.single_eye_mode.length > 0
+          ? event.single_eye_mode
+          : this.previewPublisher.singleEyeMode;
       this.previewPublisher.state =
         typeof event.preview_state === "string" ? event.preview_state : "starting";
       this.previewPublisher.statusText =
@@ -1542,6 +2123,23 @@ export class JetsonRuntimeCaptureBackend {
         ...event,
         sender_received_at_ms: senderReceivedAtMs,
       };
+      this.previewPublisher.captureTransport =
+        typeof event.capture_transport === "string" && event.capture_transport.length > 0
+          ? event.capture_transport
+          : this.previewPublisher.captureTransport;
+      this.previewPublisher.fallbackActive =
+        typeof event.fallback_active === "boolean"
+          ? event.fallback_active
+          : this.previewPublisher.fallbackActive;
+      this.previewPublisher.liveSourceKind =
+        typeof event.live_source_kind === "string" && event.live_source_kind.length > 0
+          ? event.live_source_kind
+          : this.previewPublisher.liveSourceKind;
+      const {
+        sourceTimestampMs,
+        sourceTimestampLabel,
+        sourceAgeAtSenderMs,
+      } = this.resolvePreviewPayloadSourceTiming(eventWithSenderTiming);
       const frameId =
         typeof eventWithSenderTiming.frame_id === "number" &&
         Number.isFinite(eventWithSenderTiming.frame_id)
@@ -1567,13 +2165,63 @@ export class JetsonRuntimeCaptureBackend {
         previousEstimate: this.previewPublisher.availabilityFpsObserved,
         intervalMs: availabilityIntervalMs,
       });
+      const freshnessPolicy = this.resolvePreviewFreshnessPolicy();
       const hasPendingWaiters = this.previewPublisher.pendingFrameWaiters.length > 0;
       const overwroteUnconsumedLatest =
         !hasPendingWaiters &&
         this.previewPublisher.latestFrameId > this.previewPublisher.lastConsumedFrameId;
+      const supersededFrameId = overwroteUnconsumedLatest
+        ? this.previewPublisher.latestFrameId
+        : undefined;
       this.previewPublisher.lastAvailableFrameId = frameId;
       this.previewPublisher.lastAvailableAtMs = senderReceivedAtMs;
+      this.previewPublisher.latestSourceTimestampMs = sourceTimestampMs;
+      this.previewPublisher.latestSourceTimestampLabel = sourceTimestampLabel;
+      this.previewPublisher.latestSourceAgeAtSenderMs = sourceAgeAtSenderMs;
       this.previewPublisher.availabilityFpsObserved = availabilityFpsObserved;
+      if (
+        typeof sourceAgeAtSenderMs === "number" &&
+        sourceAgeAtSenderMs >= freshnessPolicy.maxSourceAgeMs
+      ) {
+        console.warn(
+          `[sender-preview-freshness] JETSON LIVE SOURCE STALE suspected preview_frame_id=${frameId} source_age_at_sender_ms=${sourceAgeAtSenderMs} source_ts_ms=${
+            sourceTimestampMs ?? "-"
+          } source_ts_label=${sourceTimestampLabel ?? "-"} capture_transport=${
+            this.previewPublisher.captureTransport ?? "-"
+          } require_fresh_frames=${this.requireFreshFrames ? "yes" : "no"} threshold_ms=${
+            freshnessPolicy.maxSourceAgeMs
+          }`,
+        );
+      } else if (
+        this.previewFreshness.lastAdvanceLogAtMs === undefined ||
+        senderReceivedAtMs - this.previewFreshness.lastAdvanceLogAtMs >=
+          JETSON_PREVIEW_FRESHNESS_LOG_INTERVAL_MS
+      ) {
+        console.log(
+          `[sender-preview-freshness] JETSON SOURCE TO SENDER preview_frame_id=${frameId} source_ts_ms=${
+            sourceTimestampMs ?? "-"
+          } source_ts_label=${sourceTimestampLabel ?? "-"} source_age_at_sender_ms=${
+            sourceAgeAtSenderMs ?? "-"
+          } sender_received_at_ms=${senderReceivedAtMs}`,
+        );
+      }
+      if (overwroteUnconsumedLatest) {
+        this.previewPublisher.supersededFrameDropCount += 1;
+        const lastDropLogAtMs = this.previewPublisher.lastSupersededDropLogAtMs;
+        if (
+          typeof lastDropLogAtMs !== "number" ||
+          senderReceivedAtMs - lastDropLogAtMs >= JETSON_PREVIEW_DROP_LOG_INTERVAL_MS
+        ) {
+          this.previewPublisher.lastSupersededDropLogAtMs = senderReceivedAtMs;
+          console.log(
+            `[sender-preview-latency] JETSON FRAME DROP superseded_before_encode dropped_preview_frame_id=${
+              supersededFrameId ?? "-"
+            } latest_preview_frame_id=${frameId} pending_waiters=${
+              this.previewPublisher.pendingFrameWaiters.length
+            } total_drops=${this.previewPublisher.supersededFrameDropCount}`,
+          );
+        }
+      }
       this.previewPublisher.latestFramePayload = {
         ...eventWithSenderTiming,
         frame_id_delta_from_previous: frameIdDeltaFromPrevious,
@@ -1657,6 +2305,25 @@ export class JetsonRuntimeCaptureBackend {
     );
   }
 
+  relayPreviewPublisherDiagnosticStderr(chunk) {
+    const normalizedChunk = typeof chunk === "string" ? chunk : String(chunk ?? "");
+    if (normalizedChunk.length === 0) {
+      return;
+    }
+
+    const bufferedChunk = `${this.previewPublisher.stderrRelayCarryover ?? ""}${normalizedChunk}`;
+    const lines = bufferedChunk.split(/\r?\n/);
+    this.previewPublisher.stderrRelayCarryover = lines.pop() ?? "";
+
+    for (const line of lines) {
+      const sanitizedLine = sanitizeText(line);
+      if (!sanitizedLine.includes("JETSON ")) {
+        continue;
+      }
+      console.log(`[sender-preview-control] ${sanitizedLine}`);
+    }
+  }
+
   recordPreviewPublisherParsedEvent(event) {
     if (this.previewPublisher.startupFirstParsedEventAtMs !== undefined) {
       return;
@@ -1732,6 +2399,7 @@ export class JetsonRuntimeCaptureBackend {
     this.previewPublisher.child = undefined;
     this.previewPublisher.exitPromise = undefined;
     this.previewPublisher.stderrBuffer = "";
+    this.previewPublisher.stderrRelayCarryover = "";
     this.previewPublisher.streamParser = new JetsonPreviewPublisherStreamParser();
     this.previewPublisher.intentionalStopReason = undefined;
     this.previewPublisher.latestFramePayload = undefined;
@@ -1992,6 +2660,26 @@ function createPreviewFramePairFromPayload(previewPayload, options = {}) {
     Number.isFinite(previewPayload.capture_pts_ms)
       ? previewPayload.capture_pts_ms
       : undefined;
+  const captureTsMs =
+    typeof previewPayload.capture_ts_ms === "number" &&
+    Number.isFinite(previewPayload.capture_ts_ms)
+      ? previewPayload.capture_ts_ms
+      : capturePtsMs ?? timestampMs;
+  const encodeStartTsMs =
+    typeof previewPayload.encode_start_ts_ms === "number" &&
+    Number.isFinite(previewPayload.encode_start_ts_ms)
+      ? previewPayload.encode_start_ts_ms
+      : undefined;
+  const encodeEndTsMs =
+    typeof previewPayload.encode_end_ts_ms === "number" &&
+    Number.isFinite(previewPayload.encode_end_ts_ms)
+      ? previewPayload.encode_end_ts_ms
+      : undefined;
+  const publishTsMs =
+    typeof previewPayload.publish_ts_ms === "number" &&
+    Number.isFinite(previewPayload.publish_ts_ms)
+      ? previewPayload.publish_ts_ms
+      : publishedAtMs;
   const capturePtsSource =
     typeof previewPayload.capture_pts_source === "string" &&
     previewPayload.capture_pts_source.length > 0
@@ -2159,12 +2847,40 @@ function createPreviewFramePairFromPayload(previewPayload, options = {}) {
       previewPublisherPublishedAtMs: publishedAtMs,
       previewFrameEmitCompleteAtMs: frameEmitCompleteAtMs,
       previewSenderReceivedAtMs: senderReceivedAtMs,
+      captureTsMs,
+      capture_ts_ms: captureTsMs,
+      ...(encodeStartTsMs === undefined
+        ? {}
+        : {
+            encodeStartTsMs,
+            encode_start_ts_ms: encodeStartTsMs,
+          }),
+      ...(encodeEndTsMs === undefined
+        ? {}
+        : {
+            encodeEndTsMs,
+            encode_end_ts_ms: encodeEndTsMs,
+          }),
+      ...(publishTsMs === undefined
+        ? {}
+        : {
+            publishTsMs,
+            publish_ts_ms: publishTsMs,
+          }),
       previewLeftReceivedAtMs: leftReceivedAtMs,
       previewRightReceivedAtMs: rightReceivedAtMs,
       previewProfileName: profileName,
       previewCaptureDurationMs: previewPayload.capture_duration_ms,
       previewPublishFps: previewPayload.publish_fps,
       previewAvailabilityFpsObserved,
+      previewCaptureTransport: previewPayload.capture_transport,
+      previewFallbackActive: previewPayload.fallback_active,
+      previewLiveSourceKind: previewPayload.live_source_kind,
+      previewOutputWidth: previewPayload.preview_output_width,
+      previewOutputHeight: previewPayload.preview_output_height,
+      previewJpegQuality: previewPayload.preview_jpeg_quality,
+      previewLowLatencyMode: previewPayload.low_latency_mode,
+      previewSingleEyeMode: previewPayload.single_eye_mode,
       ...timingDebugExtras,
     },
   };
@@ -2512,7 +3228,20 @@ function createInitialPreviewPublisherState() {
     lastConsumedFrameId: 0,
     lastAvailableFrameId: undefined,
     lastAvailableAtMs: undefined,
+    latestSourceTimestampMs: undefined,
+    latestSourceTimestampLabel: undefined,
+    latestSourceAgeAtSenderMs: undefined,
     availabilityFpsObserved: undefined,
+    supersededFrameDropCount: 0,
+    lastSupersededDropLogAtMs: undefined,
+    captureTransport: undefined,
+    fallbackActive: undefined,
+    liveSourceKind: undefined,
+    previewOutputWidth: undefined,
+    previewOutputHeight: undefined,
+    previewJpegQuality: undefined,
+    lowLatencyMode: undefined,
+    singleEyeMode: undefined,
     pendingFrameWaiters: [],
     startupReady: false,
     resolveStartup: undefined,
@@ -2531,17 +3260,96 @@ function createInitialPreviewPublisherState() {
     startupFirstParsedStatusText: undefined,
     startupFirstStderrAtMs: undefined,
     startupStderrBytesReceived: 0,
+    stderrRelayCarryover: "",
   };
+}
+
+function computePreviewPairSignature(previewFramePair) {
+  const leftBytes = Buffer.isBuffer(previewFramePair?.left?.bytes)
+    ? previewFramePair.left.bytes
+    : undefined;
+  const rightBytes = Buffer.isBuffer(previewFramePair?.right?.bytes)
+    ? previewFramePair.right.bytes
+    : undefined;
+  const leftSignature = computeSampledBufferSignature(leftBytes);
+  const rightSignature = computeSampledBufferSignature(rightBytes);
+  return `${leftSignature}:${rightSignature}`;
+}
+
+function computeSampledBufferSignature(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    return "none";
+  }
+
+  let hash = 0x811c9dc5;
+  const sampleOffsets = [0, Math.max(0, Math.floor(buffer.length / 2) - 32), Math.max(0, buffer.length - 64)];
+  for (const startOffset of sampleOffsets) {
+    const endOffset = Math.min(buffer.length, startOffset + 64);
+    for (let index = startOffset; index < endOffset; index += 1) {
+      hash ^= buffer[index];
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+  }
+
+  return `${buffer.length.toString(16)}-${hash.toString(16).padStart(8, "0")}`;
+}
+
+function resolveSingleEyeModeEnv() {
+  const rawValue = process.env[SINGLE_EYE_MODE_ENV_VAR];
+  if (typeof rawValue !== "string" || rawValue.trim().length === 0) {
+    return undefined;
+  }
+
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized !== "left" && normalized !== "right") {
+    throw new Error(
+      `${SINGLE_EYE_MODE_ENV_VAR} must be "left" or "right" when provided.`,
+    );
+  }
+  return normalized;
+}
+
+function resolvePreviewPublisherFpsCap() {
+  const rawValue = process.env[FORCE_MAX_FPS_ENV_VAR];
+  if (typeof rawValue === "string" && rawValue.trim().length > 0) {
+    const parsedValue = Number(rawValue.trim());
+    if (!Number.isFinite(parsedValue) || parsedValue <= 0) {
+      throw new Error(`${FORCE_MAX_FPS_ENV_VAR} must be a positive number.`);
+    }
+    return parsedValue;
+  }
+
+  if (envVarEnabled(LOW_LATENCY_MODE_ENV_VAR)) {
+    return LOW_LATENCY_DEFAULT_FPS_CAP;
+  }
+
+  return undefined;
+}
+
+function buildPreviewPublisherChildEnv() {
+  const childEnv = {
+    ...process.env,
+  };
+  const singleEyeMode = resolveSingleEyeModeEnv();
+  if (
+    singleEyeMode &&
+    (typeof childEnv[PREVIEW_SINGLE_EYE_ENV_VAR] !== "string" ||
+      childEnv[PREVIEW_SINGLE_EYE_ENV_VAR].trim().length === 0)
+  ) {
+    childEnv[PREVIEW_SINGLE_EYE_ENV_VAR] = singleEyeMode;
+  }
+  return childEnv;
 }
 
 function resolvePreviewPublisherFps(bridge) {
   const requestedFps = bridge.options.fps;
+  const fpsCap = resolvePreviewPublisherFpsCap();
   if (
     typeof requestedFps === "number" &&
     Number.isFinite(requestedFps) &&
     requestedFps > 0
   ) {
-    return requestedFps;
+    return typeof fpsCap === "number" ? Math.min(requestedFps, fpsCap) : requestedFps;
   }
 
   const runtimeFps =
@@ -2549,10 +3357,10 @@ function resolvePreviewPublisherFps(bridge) {
     bridge.effectiveConfig?.camera?.fps ??
     bridge.effectiveConfig?.active_profile?.fps;
   if (typeof runtimeFps === "number" && Number.isFinite(runtimeFps) && runtimeFps > 0) {
-    return runtimeFps;
+    return typeof fpsCap === "number" ? Math.min(runtimeFps, fpsCap) : runtimeFps;
   }
 
-  return 1;
+  return typeof fpsCap === "number" ? fpsCap : 1;
 }
 
 class PreviewBridgeProbe {
