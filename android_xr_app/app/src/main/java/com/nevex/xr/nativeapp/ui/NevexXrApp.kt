@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -49,9 +50,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -61,8 +64,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -85,6 +91,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -112,10 +120,15 @@ import com.nevex.xr.nativeapp.stream.StereoFrameLayoutHint
 import com.nevex.xr.nativeapp.stream.StereoPresentationTarget
 import com.nevex.xr.nativeapp.ui.boot.BootSequenceOverlay
 import com.nevex.xr.nativeapp.ui.menu.MenuOverlayPanel
+import com.nevex.xr.nativeapp.ui.overlay.HeadsetOperatorControlActions
+import com.nevex.xr.nativeapp.ui.overlay.HeadsetOperatorControlOverlay
 import com.nevex.xr.nativeapp.ui.overlay.LiveViewOverlayLayer
+import com.nevex.xr.nativeapp.ui.overlay.VisibleEdgeDetectOverlay
 import com.nevex.xr.nativeapp.ui.state.CaptureFeedbackTone
 import com.nevex.xr.nativeapp.ui.state.CaptureFeedbackUiState
 import com.nevex.xr.nativeapp.ui.state.CaptureShellUiState
+import com.nevex.xr.nativeapp.ui.state.HeadsetControlMode
+import com.nevex.xr.nativeapp.ui.state.HeadsetControlUiState
 import com.nevex.xr.nativeapp.ui.state.MissionProfile
 import com.nevex.xr.nativeapp.ui.state.NevexMenuScreen
 import com.nevex.xr.nativeapp.ui.state.NevexMenuUiState
@@ -160,6 +173,16 @@ private const val EYE_RENDER_TRACE_LOG_INTERVAL_FRAMES = 300L
 private const val EYE_DISPLAY_ROTATION_DEGREES = 90f
 private const val FORCE_FULLSCREEN_HEADSET_COMPOSE_PATH = true
 private const val FULLSCREEN_COMPOSE_IMAGE_ROTATION_DEGREES = 180f
+private const val FORCE_HEADSET_OPERATOR_OVERLAY_VISIBLE_FOR_DEBUG = true
+private const val ENABLE_LOCAL_XR_EDGE_RENDERER_FALLBACK = false
+// IMMERSIVE: binocular presentation tuning
+// reduce flat-panel feel without changing transport path
+private const val HeadsetImmersiveEyeViewportWidthFraction = 0.53f
+private val HeadsetImmersiveVerticalBias = 0.dp
+private val HeadsetImmersiveLeftImageBias = 8.dp
+private val HeadsetImmersiveRightImageBias = (-8).dp
+private const val HeadsetImmersiveImageScale = 1.05f
+private val HeadsetImmersiveOverlayOffsetY = 96.dp
 private val StereoBinocularPanelWidth = 1608.dp
 private val StereoBinocularPanelHeight = 600.dp
 private val StereoBinocularEyeSpacing = 48.dp
@@ -185,6 +208,7 @@ fun NevexXrApp(
     val overlayUiState by viewModel.overlayUiState.collectAsState()
     val bootSequenceUiState by viewModel.bootSequenceUiState.collectAsState()
     val captureShellUiState by viewModel.captureShellUiState.collectAsState()
+    val headsetControlUiState by viewModel.headsetControlUiState.collectAsState()
     val operatorPreferencesReady by viewModel.operatorPreferencesReady.collectAsState()
     val appContext = LocalContext.current.applicationContext
     val session = LocalSession.current
@@ -286,10 +310,45 @@ fun NevexXrApp(
         )
     }
 
+    val headsetControlActions = HeadsetOperatorControlActions(
+        onToggleVisibility = viewModel::toggleHeadsetControlVisibility,
+        onSetMode = viewModel::setHeadsetControlMode,
+        onBrightnessChange = viewModel::setBrightness,
+        onGainChange = viewModel::setHeadsetGain,
+        onEdgeThresholdChange = viewModel::setHeadsetEdgeThreshold,
+        onBrightnessStep = viewModel::nudgeHeadsetBrightness,
+        onGainStep = viewModel::nudgeHeadsetGain,
+        onEdgeThresholdStep = viewModel::nudgeHeadsetEdgeThreshold,
+        onSnapshot = viewModel::requestBackendSnapshot,
+        onToggleRecording = {
+            if (captureShellUiState.recordingActive) {
+                viewModel.stopRecording()
+            } else {
+                viewModel.startRecording()
+            }
+        },
+        onResetUi = viewModel::resetHeadsetControlOverlay,
+    )
+    // DEBUG: force operator overlay visible for validation
+    val headsetOverlayUiState = if (FORCE_HEADSET_OPERATOR_OVERLAY_VISIBLE_FOR_DEBUG) {
+        headsetControlUiState.copy(visible = true)
+    } else {
+        headsetControlUiState
+    }
+    val headsetOverlayActions = if (FORCE_HEADSET_OPERATOR_OVERLAY_VISIBLE_FOR_DEBUG) {
+        headsetControlActions.copy(onToggleVisibility = {})
+    } else {
+        headsetControlActions
+    }
+
     NevexTheme {
         if (useHeadsetFullscreenComposePath) {
             HeadsetFullscreenComposeBinocularScreen(
                 uiState = uiState,
+                overlayUiState = overlayUiState,
+                captureUiState = captureShellUiState,
+                headsetControlUiState = headsetOverlayUiState,
+                headsetControlActions = headsetOverlayActions,
                 leftEyeUiState = viewModel.leftEyeUiState,
                 rightEyeUiState = viewModel.rightEyeUiState,
                 modifier = Modifier.fillMaxSize(),
@@ -465,12 +524,46 @@ fun NevexXrApp(
 @Composable
 private fun HeadsetFullscreenComposeBinocularScreen(
     uiState: NevexXrUiState,
+    overlayUiState: OverlayUiState,
+    captureUiState: CaptureShellUiState,
+    headsetControlUiState: HeadsetControlUiState,
+    headsetControlActions: HeadsetOperatorControlActions,
     leftEyeUiState: StateFlow<NevexEyeBitmapUiState>,
     rightEyeUiState: StateFlow<NevexEyeBitmapUiState>,
     modifier: Modifier = Modifier,
 ) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var presenterAttachGeneration by remember { mutableStateOf(0L) }
+    var minimumVisibleReceivedAtElapsedNanos by remember {
+        mutableStateOf(SystemClock.elapsedRealtimeNanos())
+    }
+
     LaunchedEffect(Unit) {
         Log.i(UI_LOG_TAG, "Headset fullscreen compose binocular screen composed")
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        fun resetVisiblePresenterState(reason: String) {
+            presenterAttachGeneration += 1L
+            minimumVisibleReceivedAtElapsedNanos = SystemClock.elapsedRealtimeNanos()
+            Log.i(
+                UI_LOG_TAG,
+                "XR STARTUP RESET stale frame state: reason=$reason " +
+                    "attachGeneration=$presenterAttachGeneration " +
+                    "minimumReceivedAtElapsedNanos=$minimumVisibleReceivedAtElapsedNanos",
+            )
+        }
+
+        resetVisiblePresenterState(reason = "initial_attach")
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START || event == Lifecycle.Event.ON_RESUME) {
+                resetVisiblePresenterState(reason = "lifecycle_${event.name.lowercase(Locale.US)}")
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     Box(
@@ -479,49 +572,61 @@ private fun HeadsetFullscreenComposeBinocularScreen(
             .traceLayoutNode("headset-fullscreen-compose-root")
             .traceFirstDraw("headset-fullscreen-compose-root"),
     ) {
-        Column(
+        // IMMERSIVE: binocular rendering (no panel metaphor)
+        // each eye is a viewport, not a window.
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(28.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+                .traceLayoutNode("headset-immersive-binocular-viewport")
+                .traceFirstDraw("headset-immersive-binocular-viewport"),
         ) {
-            Text(
-                text = "NEVEX HEADSET FULLSCREEN COMPOSE",
-                color = Color.White,
-                fontSize = 34.sp,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Text(
-                text = "${uiState.lifecycleText} | ${uiState.statusText}",
-                color = Color(0xFFE5ECFF),
-                fontSize = 20.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(
+            FullscreenComposeEyePane(
+                eye = StereoEyePanel.Left,
+                eyeUiState = leftEyeUiState,
+                overlayUiState = overlayUiState,
+                headsetControlUiState = headsetControlUiState,
+                presenterAttachGeneration = presenterAttachGeneration,
+                minimumVisibleReceivedAtElapsedNanos = minimumVisibleReceivedAtElapsedNanos,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
-            ) {
-                FullscreenComposeEyePane(
-                    eye = StereoEyePanel.Left,
-                    eyeUiState = leftEyeUiState,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                )
-                FullscreenComposeEyePane(
-                    eye = StereoEyePanel.Right,
-                    eyeUiState = rightEyeUiState,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                )
-            }
+                    .align(Alignment.CenterStart)
+                    .fillMaxWidth(HeadsetImmersiveEyeViewportWidthFraction)
+                    .fillMaxHeight(),
+            )
+            FullscreenComposeEyePane(
+                eye = StereoEyePanel.Right,
+                eyeUiState = rightEyeUiState,
+                overlayUiState = overlayUiState,
+                headsetControlUiState = headsetControlUiState,
+                presenterAttachGeneration = presenterAttachGeneration,
+                minimumVisibleReceivedAtElapsedNanos = minimumVisibleReceivedAtElapsedNanos,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxWidth(HeadsetImmersiveEyeViewportWidthFraction)
+                    .fillMaxHeight(),
+            )
+            // CRITICAL: shared overlay rendered inside binocular viewport to ensure visibility in XR
+            HeadsetOperatorControlOverlay(
+                uiState = headsetControlUiState,
+                actions = headsetControlActions,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .offset(y = HeadsetImmersiveOverlayOffsetY),
+            )
         }
+        StatusPill(
+            title = uiState.lifecycleText,
+            subtitle = "${headsetControlUiState.activeMode.label} | ${uiState.statusText}",
+            accentColor = if (uiState.hasLiveFrame) NevexSuccess else NevexAccent,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 14.dp),
+        )
+        LiveCaptureFeedbackOverlay(
+            captureUiState = captureUiState,
+            modifier = Modifier
+                .matchParentSize()
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+        )
     }
 }
 
@@ -529,12 +634,28 @@ private fun HeadsetFullscreenComposeBinocularScreen(
 private fun FullscreenComposeEyePane(
     eye: StereoEyePanel,
     eyeUiState: StateFlow<NevexEyeBitmapUiState>,
+    overlayUiState: OverlayUiState,
+    headsetControlUiState: HeadsetControlUiState,
+    presenterAttachGeneration: Long,
+    minimumVisibleReceivedAtElapsedNanos: Long,
     modifier: Modifier = Modifier,
 ) {
     val eyeState by eyeUiState.collectAsState()
-    val bitmap = eyeState.bitmap
-    val imageBitmap = remember(eyeState.frameId, eyeState.bitmapIdentityHash) { bitmap?.asImageBitmap() }
-    var lastLoggedFrameId by remember { mutableStateOf(-1L) }
+    val frameReceivedAtElapsedNanos = eyeState.receivedAtElapsedNanos
+    val frameEligibleForCurrentAttach = frameReceivedAtElapsedNanos != null &&
+        frameReceivedAtElapsedNanos >= minimumVisibleReceivedAtElapsedNanos
+    val bitmap = eyeState.bitmap.takeIf { frameEligibleForCurrentAttach }
+    val visibleFrameId = eyeState.frameId.takeIf { frameEligibleForCurrentAttach }
+    val visibleBitmapIdentityHash = eyeState.bitmapIdentityHash.takeIf { frameEligibleForCurrentAttach }
+    val edgeDetectActive = headsetControlUiState.activeMode == HeadsetControlMode.EdgeDetect
+    val useLocalEdgeRendererFallback = edgeDetectActive && ENABLE_LOCAL_XR_EDGE_RENDERER_FALLBACK
+    var lastLoggedSwapFrameId by remember { mutableStateOf(-1L) }
+    var lastLoggedPresentedFrameId by remember { mutableStateOf(-1L) }
+    var lastLoggedSkippedFrameId by remember { mutableStateOf(-1L) }
+    var firstPresentedAttachToken by remember { mutableStateOf<String?>(null) }
+    var presentedFrameId by remember { mutableStateOf<Long?>(null) }
+    var presentedBitmapIdentityHash by remember { mutableStateOf<Int?>(null) }
+    var presentedImageBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
     val paneTag = remember(eye) { "${eye.title.lowercase(Locale.US).replace(' ', '-')}-fullscreen-pane" }
     val placeholderColor = if (eye == StereoEyePanel.Left) {
         Color(0xFF173EA8)
@@ -546,80 +667,219 @@ private fun FullscreenComposeEyePane(
         Log.i(UI_LOG_TAG, "${eye.title} fullscreen compose pane active")
     }
 
-    LaunchedEffect(eyeState.frameId, eyeState.bitmapIdentityHash) {
+    LaunchedEffect(presenterAttachGeneration, eyeState.streamGeneration) {
+        lastLoggedSwapFrameId = -1L
+        lastLoggedPresentedFrameId = -1L
+        lastLoggedSkippedFrameId = -1L
+        firstPresentedAttachToken = null
+        presentedFrameId = null
+        presentedBitmapIdentityHash = null
+        presentedImageBitmap = null
+        if (eyeState.streamGeneration > 0L) {
+            Log.i(
+                UI_LOG_TAG,
+                "${eye.title} XR presenter reset: attachGeneration=$presenterAttachGeneration " +
+                    "streamGeneration=${eyeState.streamGeneration}",
+            )
+        }
+    }
+
+    LaunchedEffect(
+        presenterAttachGeneration,
+        eyeState.streamGeneration,
+        eyeState.frameId,
+        eyeState.bitmapIdentityHash,
+        frameEligibleForCurrentAttach,
+    ) {
         val frameId = eyeState.frameId ?: return@LaunchedEffect
-        if (lastLoggedFrameId >= 0L && frameId - lastLoggedFrameId < EYE_RENDER_TRACE_LOG_INTERVAL_FRAMES) {
+        if (frameEligibleForCurrentAttach || eyeState.bitmap == null) {
             return@LaunchedEffect
         }
-        lastLoggedFrameId = frameId
-        val contentProbe = bitmap?.let(::probeBitmapContent)
+        if (
+            lastLoggedSkippedFrameId >= 0L &&
+            frameId - lastLoggedSkippedFrameId < EYE_RENDER_TRACE_LOG_INTERVAL_FRAMES
+        ) {
+            return@LaunchedEffect
+        }
+        lastLoggedSkippedFrameId = frameId
         Log.i(
             UI_LOG_TAG,
-            "${eye.title} fullscreen compose frame: frameId=$frameId " +
-                "bitmapId=${eyeState.bitmapIdentityHash ?: -1} " +
-                "bitmapSize=${bitmap?.width ?: -1}x${bitmap?.height ?: -1} " +
-                "bitmapConfig=${bitmap?.config ?: "null"} " +
-                "bitmapMutable=${bitmap?.isMutable ?: false} " +
-                "bitmapRecycled=${bitmap?.isRecycled ?: false} " +
-                "imageBitmapSize=${imageBitmap?.width ?: -1}x${imageBitmap?.height ?: -1} " +
-                "content=${contentProbe?.summary ?: "none"}",
+            "${eye.title} XR FRAME SKIPPED reason=pre_attach_fence frameId=$frameId " +
+                "attachGeneration=$presenterAttachGeneration " +
+                "streamGeneration=${eyeState.streamGeneration}",
         )
     }
 
-    Box(
-        modifier = modifier
-            .traceLayoutNode(paneTag)
-            .traceFirstDraw(paneTag)
-            .clip(MaterialTheme.shapes.large)
-            .background(Color.Black)
-            .border(2.dp, NevexBorder, MaterialTheme.shapes.large),
+    LaunchedEffect(
+        presenterAttachGeneration,
+        eyeState.streamGeneration,
+        visibleFrameId,
+        visibleBitmapIdentityHash,
     ) {
-        if (imageBitmap == null) {
-            ComposeCanvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .traceLayoutNode("$paneTag-placeholder")
-                    .traceFirstDraw("$paneTag-placeholder"),
+        val frameId = visibleFrameId ?: return@LaunchedEffect
+        val visibleBitmap = bitmap ?: return@LaunchedEffect
+        val latestPresentedFrameId = presentedFrameId
+        if (latestPresentedFrameId != null && frameId <= latestPresentedFrameId) {
+            if (
+                lastLoggedSkippedFrameId < 0L ||
+                frameId - lastLoggedSkippedFrameId >= EYE_RENDER_TRACE_LOG_INTERVAL_FRAMES
             ) {
-                drawRect(color = placeholderColor)
+                lastLoggedSkippedFrameId = frameId
+                Log.i(
+                    UI_LOG_TAG,
+                    "${eye.title} XR FRAME SKIPPED reason=older_than_presented frameId=$frameId " +
+                        "latestPresentedFrameId=$latestPresentedFrameId " +
+                        "streamGeneration=${eyeState.streamGeneration}",
+                )
             }
-        } else {
-            Image(
-                bitmap = imageBitmap,
-                contentDescription = "${eye.title} live view",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .traceLayoutNode("$paneTag-image")
-                    .traceFirstDraw("$paneTag-image")
-                    .rotate(FULLSCREEN_COMPOSE_IMAGE_ROTATION_DEGREES),
-            )
+            return@LaunchedEffect
         }
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+        presentedImageBitmap = visibleBitmap.asImageBitmap()
+        presentedFrameId = frameId
+        presentedBitmapIdentityHash = visibleBitmapIdentityHash
+        val contentProbe = bitmap?.let(::probeBitmapContent)
+        if (
+            lastLoggedSwapFrameId < 0L ||
+            frameId - lastLoggedSwapFrameId >= EYE_RENDER_TRACE_LOG_INTERVAL_FRAMES
         ) {
-            Text(
-                text = eye.title.uppercase(Locale.US),
-                color = Color.White,
-                fontSize = 28.sp,
-                fontWeight = FontWeight.ExtraBold,
-            )
-            Text(
-                text = if (imageBitmap == null) "PLACEHOLDER" else "LIVE BITMAP",
-                color = Color(0xFFE5ECFF),
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = "frame ${eyeState.frameId ?: "--"}",
-                color = Color(0xFFE5ECFF),
-                fontSize = 16.sp,
+            lastLoggedSwapFrameId = frameId
+            Log.i(
+                UI_LOG_TAG,
+                "${eye.title} XR FRAME SWAP forced frameId=$frameId " +
+                    "attachGeneration=$presenterAttachGeneration " +
+                    "streamGeneration=${eyeState.streamGeneration} " +
+                    "bitmapId=${visibleBitmapIdentityHash ?: -1} " +
+                    "bitmapSize=${bitmap?.width ?: -1}x${bitmap?.height ?: -1} " +
+                    "bitmapConfig=${bitmap?.config ?: "null"} " +
+                    "bitmapMutable=${bitmap?.isMutable ?: false} " +
+                    "bitmapRecycled=${bitmap?.isRecycled ?: false} " +
+                    "imageBitmapSize=${presentedImageBitmap?.width ?: -1}x${presentedImageBitmap?.height ?: -1} " +
+                    "content=${contentProbe?.summary ?: "none"}",
             )
         }
     }
+
+    LaunchedEffect(
+        presenterAttachGeneration,
+        eyeState.streamGeneration,
+        presentedFrameId,
+        presentedBitmapIdentityHash,
+    ) {
+        val frameId = presentedFrameId ?: return@LaunchedEffect
+        val attachToken = "$presenterAttachGeneration:${eyeState.streamGeneration}"
+        withFrameNanos {
+            if (firstPresentedAttachToken != attachToken) {
+                firstPresentedAttachToken = attachToken
+                Log.i(
+                    UI_LOG_TAG,
+                    "${eye.title} XR FIRST FRAME PRESENTED frameId=$frameId " +
+                        "attachGeneration=$presenterAttachGeneration " +
+                        "streamGeneration=${eyeState.streamGeneration}",
+                )
+            }
+            if (
+                lastLoggedPresentedFrameId < 0L ||
+                frameId - lastLoggedPresentedFrameId >= EYE_RENDER_TRACE_LOG_INTERVAL_FRAMES
+            ) {
+                lastLoggedPresentedFrameId = frameId
+                Log.i(
+                    UI_LOG_TAG,
+                    "${eye.title} XR FRAME PRESENTED frameId=$frameId " +
+                        "attachGeneration=$presenterAttachGeneration " +
+                        "streamGeneration=${eyeState.streamGeneration}",
+                )
+            }
+        }
+    }
+
+    key(presenterAttachGeneration, eyeState.streamGeneration) {
+        Box(
+            modifier = modifier
+                .traceLayoutNode(paneTag)
+                .traceFirstDraw(paneTag)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
+                    .background(Color.Black),
+            ) {
+                if (presentedImageBitmap == null && !overlayUiState.hideVisibleFeed) {
+                    ComposeCanvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .traceLayoutNode("$paneTag-placeholder")
+                            .traceFirstDraw("$paneTag-placeholder"),
+                    ) {
+                        drawRect(color = placeholderColor)
+                    }
+                } else if (!overlayUiState.hideVisibleFeed) {
+                    if (useLocalEdgeRendererFallback) {
+                        // EDGE MODE: backend-rendered on Jetson for live responsiveness.
+                        // local XR edge renderer disabled for normal live path.
+                        // Keep this fallback hook dormant for targeted debug use only.
+                        VisibleEdgeDetectOverlay(
+                            sourceBitmap = bitmap,
+                            frameId = visibleFrameId,
+                            threshold = headsetControlUiState.edgeThreshold,
+                            modifier = Modifier
+                                .immersiveHeadsetImageSurface(eye)
+                                .traceLayoutNode("$paneTag-edge-image")
+                                .traceFirstDraw("$paneTag-edge-image")
+                                .rotate(FULLSCREEN_COMPOSE_IMAGE_ROTATION_DEGREES),
+                        )
+                    } else {
+                        // EDGE MODE: backend-rendered on Jetson for live responsiveness.
+                        // local XR edge renderer disabled for normal live path.
+                        // The incoming live frame already reflects Jetson's selected display mode.
+                        presentedImageBitmap?.let { liveImage ->
+                            key(
+                                presenterAttachGeneration,
+                                eyeState.streamGeneration,
+                                presentedFrameId,
+                                presentedBitmapIdentityHash,
+                            ) {
+                                Image(
+                                    bitmap = liveImage,
+                                    contentDescription = "${eye.title} live view",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .immersiveHeadsetImageSurface(eye)
+                                        .traceLayoutNode("$paneTag-image")
+                                        .traceFirstDraw("$paneTag-image")
+                                        .rotate(FULLSCREEN_COMPOSE_IMAGE_ROTATION_DEGREES),
+                                )
+                            }
+                        }
+                    }
+                }
+                // Thermal visuals intentionally remain local for now. If thermal later moves to a
+                // backend-authoritative path, update this overlay layer rather than the live image.
+                LiveViewOverlayLayer(
+                    overlayUiState = overlayUiState,
+                    showThermalHud = false,
+                    showThermalPreviewBadge = false,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+    }
+}
+
+private fun Modifier.immersiveHeadsetImageSurface(
+    eye: StereoEyePanel,
+): Modifier {
+    val horizontalBias = when (eye) {
+        StereoEyePanel.Left -> HeadsetImmersiveLeftImageBias
+        StereoEyePanel.Right -> HeadsetImmersiveRightImageBias
+    }
+    return this
+        .fillMaxSize()
+        .offset(
+            x = horizontalBias,
+            y = HeadsetImmersiveVerticalBias,
+        )
+        .scale(HeadsetImmersiveImageScale)
 }
 
 private fun resolvePresentationTarget(

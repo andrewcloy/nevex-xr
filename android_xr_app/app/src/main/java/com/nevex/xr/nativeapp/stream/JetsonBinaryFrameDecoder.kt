@@ -8,6 +8,14 @@ private const val BINARY_VERSION = 1
 private const val BINARY_MESSAGE_TYPE = 1
 private const val FIXED_HEADER_SIZE = 20
 
+data class JetsonBinaryFrameMetadata(
+    val frameId: Long,
+    val timestampMs: Long?,
+    val capturePtsMs: Long?,
+    val previewReceivedMs: Long?,
+    val senderSocketSendAtMs: Long?,
+)
+
 class JetsonBinaryFrameDecoder {
     private val leftEyeBuffers = ReusableBitmapBuffers(reuseEnabled = false)
     private val rightEyeBuffers = ReusableBitmapBuffers(reuseEnabled = false)
@@ -94,6 +102,44 @@ class JetsonBinaryFrameDecoder {
     fun resetMetrics() {
         leftEyeBuffers.resetMetrics()
         rightEyeBuffers.resetMetrics()
+    }
+
+    fun peekFrameMetadata(messageBytes: ByteArray): JetsonBinaryFrameMetadata {
+        require(messageBytes.size >= FIXED_HEADER_SIZE) {
+            "Binary stereo frame must be at least $FIXED_HEADER_SIZE bytes."
+        }
+
+        val magic = messageBytes.decodeToString(startIndex = 0, endIndex = 4)
+        require(magic == BINARY_MAGIC) { "Unexpected binary frame magic: $magic" }
+
+        val version = messageBytes[4].toInt() and 0xFF
+        require(version == BINARY_VERSION) { "Unsupported binary frame version: $version" }
+
+        val messageType = messageBytes[5].toInt() and 0xFF
+        require(messageType == BINARY_MESSAGE_TYPE) {
+            "Unsupported binary frame type: $messageType"
+        }
+
+        val headerLength = readUInt32(messageBytes, 8)
+        val headerStart = FIXED_HEADER_SIZE
+        val headerEnd = headerStart + headerLength
+        val envelope = JSONObject(
+            messageBytes.decodeToString(startIndex = headerStart, endIndex = headerEnd),
+        )
+        require(envelope.optString("messageType") == "stereo_frame") {
+            "Binary frame header must describe a stereo_frame."
+        }
+        val payload = envelope.getJSONObject("payload")
+        val frameId = payload.optLong("frameId", -1L)
+        require(frameId >= 0L) { "Binary stereo frame payload.frameId is required." }
+        val extras = payload.optJSONObject("extras")
+        return JetsonBinaryFrameMetadata(
+            frameId = frameId,
+            timestampMs = payload.optLongOrNull("timestampMs"),
+            capturePtsMs = payload.optLongOrNull("capturePtsMs") ?: extras?.optLongOrNull("capturePtsMs"),
+            previewReceivedMs = payload.optLongOrNull("previewReceivedMs") ?: extras?.optLongOrNull("previewReceivedMs"),
+            senderSocketSendAtMs = payload.optLongOrNull("senderSocketSendAtMs") ?: extras?.optLongOrNull("senderSocketSendAtMs"),
+        )
     }
 
     private fun readUInt32(bytes: ByteArray, offset: Int): Int {

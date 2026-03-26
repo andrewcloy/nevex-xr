@@ -113,6 +113,7 @@ data class StereoEyeFramePresentedEvent(
 )
 
 data class StereoRenderableFrame(
+    val streamGeneration: Long = 0L,
     val frameId: Long? = null,
     val timestampMs: Long? = null,
     val capturePtsMs: Long? = null,

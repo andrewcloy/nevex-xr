@@ -21,6 +21,7 @@ import com.nevex.xr.nativeapp.settings.OperatorPreferencesStore
 import com.nevex.xr.nativeapp.settings.PersistedViewingMode
 import com.nevex.xr.nativeapp.settings.ViewingPreferencesStore
 import com.nevex.xr.nativeapp.stream.BitmapReuseStats
+import com.nevex.xr.nativeapp.stream.JetsonControlMode
 import com.nevex.xr.nativeapp.stream.JetsonEndpoint
 import com.nevex.xr.nativeapp.stream.JetsonLifecycle
 import com.nevex.xr.nativeapp.stream.JetsonStreamRepository
@@ -42,6 +43,8 @@ import com.nevex.xr.nativeapp.ui.state.CaptureFeedbackUiState
 import com.nevex.xr.nativeapp.ui.state.CaptureShellUiState
 import com.nevex.xr.nativeapp.ui.state.DisplaySettingsUiState
 import com.nevex.xr.nativeapp.ui.state.DetectionBox
+import com.nevex.xr.nativeapp.ui.state.HeadsetControlMode
+import com.nevex.xr.nativeapp.ui.state.HeadsetControlUiState
 import com.nevex.xr.nativeapp.ui.state.MenuSelectionIndex
 import com.nevex.xr.nativeapp.ui.state.MissionProfile
 import com.nevex.xr.nativeapp.ui.state.NevexMenuScreen
@@ -98,6 +101,8 @@ private const val CALIBRATION_SCALE_MAX_ACCEPT = 1.25f
 private const val CALIBRATION_OFFSET_MAX_ACCEPT_FRACTION = 0.25f
 private const val CAPTURE_FEEDBACK_DURATION_MS = 1_500L
 private const val CAPTURE_CONFIRMATION_DURATION_MS = 3_000L
+private const val DEFAULT_HEADSET_EDGE_THRESHOLD = 0.72f
+private const val EDGE_MODE_READY_TIMEOUT_MS = 500L
 
 private enum class AutoCalibrationSessionSource {
     None,
@@ -152,6 +157,7 @@ data class NevexPresentationTraceUiState(
 )
 
 data class NevexEyeBitmapUiState(
+    val streamGeneration: Long,
     val frameId: Long?,
     val bitmap: Bitmap?,
     val receivedAtElapsedNanos: Long?,
@@ -236,6 +242,13 @@ class NevexXrViewModel : ViewModel() {
     private val recordingActiveState = MutableStateFlow(false)
     private val lastSnapshotSavedAtMs = MutableStateFlow<Long?>(null)
     private val captureFeedbackState = MutableStateFlow<CaptureFeedbackUiState?>(null)
+    // Overlay control state stays separate from the trusted live transport/render path.
+    private val headsetControlVisibility = MutableStateFlow(false)
+    private val headsetEdgeDetectEnabled = MutableStateFlow(false)
+    private val headsetEdgeThreshold = MutableStateFlow(DEFAULT_HEADSET_EDGE_THRESHOLD)
+    private val pendingHeadsetMode = MutableStateFlow<HeadsetControlMode?>(null)
+    private val pendingHeadsetModeFrameFence = MutableStateFlow<Long?>(null)
+    private var pendingHeadsetModeTimeoutJob: Job? = null
     private var bootSequenceStarted = false
     private var autoCalibrationJob: Job? = null
     private var captureFeedbackJob: Job? = null
@@ -251,6 +264,7 @@ class NevexXrViewModel : ViewModel() {
         observeCalibrationConfiguration()
         observeCalibrationBackend()
         observeConnectionAudio()
+        observeHeadsetModeTransitions()
     }
 
     val uiState: StateFlow<NevexXrUiState> = combine(
@@ -411,6 +425,7 @@ class NevexXrViewModel : ViewModel() {
     val leftEyeUiState: StateFlow<NevexEyeBitmapUiState> = repository.frameState
         .map { frameState ->
             NevexEyeBitmapUiState(
+                streamGeneration = frameState.streamGeneration,
                 frameId = frameState.frameId,
                 bitmap = frameState.leftBitmap,
                 receivedAtElapsedNanos = frameState.receivedAtElapsedNanos,
@@ -433,6 +448,7 @@ class NevexXrViewModel : ViewModel() {
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = NevexEyeBitmapUiState(
+                streamGeneration = 0L,
                 frameId = null,
                 bitmap = null,
                 receivedAtElapsedNanos = null,
@@ -449,6 +465,7 @@ class NevexXrViewModel : ViewModel() {
     val rightEyeUiState: StateFlow<NevexEyeBitmapUiState> = repository.frameState
         .map { frameState ->
             NevexEyeBitmapUiState(
+                streamGeneration = frameState.streamGeneration,
                 frameId = frameState.frameId,
                 bitmap = frameState.rightBitmap,
                 receivedAtElapsedNanos = frameState.receivedAtElapsedNanos,
@@ -471,6 +488,7 @@ class NevexXrViewModel : ViewModel() {
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = NevexEyeBitmapUiState(
+                streamGeneration = 0L,
                 frameId = null,
                 bitmap = null,
                 receivedAtElapsedNanos = null,
@@ -592,6 +610,35 @@ class NevexXrViewModel : ViewModel() {
         initialValue = CaptureShellUiState(),
     )
 
+    val headsetControlUiState: StateFlow<HeadsetControlUiState> = combine(
+        menuState,
+        captureShellUiState,
+        headsetControlVisibility,
+        headsetEdgeThreshold,
+        combine(headsetEdgeDetectEnabled, pendingHeadsetMode) { edgeDetectEnabled, requestedMode ->
+            edgeDetectEnabled to requestedMode
+        },
+    ) { currentMenuState, captureUiState, controlsVisible, edgeThreshold, edgeState ->
+        val (edgeDetectEnabled, requestedMode) = edgeState
+        HeadsetControlUiState(
+            visible = controlsVisible,
+            activeMode = resolveHeadsetControlMode(
+                displaySettings = currentMenuState.displaySettings,
+                edgeDetectEnabled = edgeDetectEnabled,
+            ),
+            pendingMode = requestedMode,
+            brightness = currentMenuState.settings.brightness,
+            gain = currentMenuState.settings.contrast,
+            edgeThreshold = edgeThreshold,
+            recordingActive = captureUiState.recordingActive,
+            snapshotStatusText = captureUiState.lastSnapshotLabel,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = HeadsetControlUiState(),
+    )
+
     fun onEndpointHostChanged(value: String) {
         endpointHost.value = value
         syncThermalConfiguration()
@@ -627,6 +674,8 @@ class NevexXrViewModel : ViewModel() {
         val host = endpointHost.value.trim().ifEmpty { defaultEndpoint.host }
         endpointHost.value = host
         diagnosticsVisible.value = false
+        headsetControlVisibility.value = false
+        clearPendingHeadsetModeActivation(reason = "connect")
         hideMenu(resetToMain = true)
         persistOperatorPreferences()
         Log.i("NevexXrUi", "Connecting to Jetson... host=$host")
@@ -635,6 +684,8 @@ class NevexXrViewModel : ViewModel() {
 
     fun disconnect() {
         diagnosticsVisible.value = false
+        headsetControlVisibility.value = false
+        clearPendingHeadsetModeActivation(reason = "disconnect")
         hideMenu(resetToMain = true)
         repository.disconnect()
     }
@@ -883,7 +934,28 @@ class NevexXrViewModel : ViewModel() {
         }
     }
 
+    fun requestBackendSnapshot() {
+        Log.i("NevexXrStream", "FORCE CONTROL TRIGGER: snapshot connected=${uiState.value.connected}")
+        hideMenu(resetToMain = false)
+        if (!uiState.value.connected) {
+            soundManager.playAlert()
+            showCaptureFeedback(
+                message = "JETSON LINK REQUIRED",
+                tone = CaptureFeedbackTone.Danger,
+            )
+            return
+        }
+        repository.requestBackendSnapshot()
+        soundManager.playClick()
+        showCaptureFeedback(
+            message = "JETSON SNAPSHOT REQUESTED",
+            tone = CaptureFeedbackTone.Neutral,
+        )
+    }
+
     fun startRecording() {
+        // Future hook point: when the backend exposes a record command on the same control
+        // channel, keep this placeholder UI path and swap the transport side only.
         hideMenu(resetToMain = false)
         if (!uiState.value.hasLiveFrame) {
             soundManager.playAlert()
@@ -1050,10 +1122,16 @@ class NevexXrViewModel : ViewModel() {
     fun restoreOperatorDefaults() {
         val defaults = missionProfileDefaults(MissionProfile.Inspection)
         endpointHost.value = defaultEndpoint.host
+        headsetControlVisibility.value = false
+        clearPendingHeadsetModeActivation(reason = "restore_operator_defaults")
+        headsetEdgeDetectEnabled.value = false
+        headsetEdgeThreshold.value = DEFAULT_HEADSET_EDGE_THRESHOLD
         menuState.update { currentState ->
             currentState.copy(
                 missionProfile = MissionProfile.Inspection,
                 settings = currentState.settings.copy(
+                    brightness = 0.55f,
+                    contrast = 0.50f,
                     overlayOpacity = 0.78f,
                     soundVolume = defaults.soundVolume,
                     autoConnectOnStartup = true,
@@ -1074,6 +1152,10 @@ class NevexXrViewModel : ViewModel() {
         persistOperatorPreferences()
         persistViewingPreferences()
         syncThermalConfiguration()
+        repository.sendControlMode(JetsonControlMode.Normal)
+        repository.queueControlBrightness(0.55f.toJetsonBrightness())
+        repository.queueControlGain(0.50f.toJetsonGain())
+        repository.queueControlEdgeThreshold(DEFAULT_HEADSET_EDGE_THRESHOLD)
     }
 
     fun cycleThermalAlignmentAdjustmentMode(forward: Boolean = true) {
@@ -1470,23 +1552,126 @@ class NevexXrViewModel : ViewModel() {
     }
 
     fun setBrightness(value: Float) {
+        val clampedValue = value.coerceIn(0f, 1f)
+        Log.i("NevexXrStream", "FORCE CONTROL TRIGGER: brightness=$clampedValue")
         menuState.update { currentState ->
             currentState.copy(
                 settings = currentState.settings.copy(
-                    brightness = value.coerceIn(0f, 1f),
+                    brightness = clampedValue,
                 ),
             )
         }
+        // Local UI remains immediate; backend control send is debounced in the repository.
+        repository.queueControlBrightness(clampedValue.toJetsonBrightness())
     }
 
     fun setContrast(value: Float) {
+        val clampedValue = value.coerceIn(0f, 1f)
         menuState.update { currentState ->
             currentState.copy(
                 settings = currentState.settings.copy(
-                    contrast = value.coerceIn(0f, 1f),
+                    contrast = clampedValue,
                 ),
             )
         }
+        repository.queueControlGain(clampedValue.toJetsonGain())
+    }
+
+    fun toggleHeadsetControlVisibility() {
+        val nextVisible = !headsetControlVisibility.value
+        headsetControlVisibility.value = nextVisible
+        if (nextVisible) {
+            soundManager.playMenuOpen()
+        } else {
+            soundManager.playMenuClose()
+        }
+    }
+
+    fun setHeadsetControlMode(mode: HeadsetControlMode) {
+        Log.i("NevexXrStream", "FORCE CONTROL TRIGGER: mode=${mode.name}")
+        val currentActiveMode = headsetControlUiState.value.activeMode
+        val requestedMode = pendingHeadsetMode.value
+        if (requestedMode == mode || (requestedMode == null && currentActiveMode == mode)) {
+            Log.i(
+                "NevexXrUi",
+                "XR MODE RESELECT no-op mode=${mode.name} " +
+                    "active=${currentActiveMode.name} pending=${requestedMode?.name ?: "-"}",
+            )
+            return
+        }
+        Log.i(
+            "NevexXrUi",
+            "XR MODE REQUEST mode=${mode.name} " +
+                "active=${currentActiveMode.name} pending=${requestedMode?.name ?: "-"}",
+        )
+        when (mode) {
+            HeadsetControlMode.Normal -> {
+                clearPendingHeadsetModeActivation(reason = "mode_request_normal")
+                headsetEdgeDetectEnabled.value = false
+                applyPrimaryViewingMode(
+                    mode = ViewingMode.Visible,
+                    syncBackendControlMode = true,
+                )
+            }
+
+            HeadsetControlMode.EdgeDetect -> {
+                headsetEdgeDetectEnabled.value = false
+                beginPendingHeadsetModeActivation(mode = HeadsetControlMode.EdgeDetect)
+                applyPrimaryViewingMode(
+                    mode = ViewingMode.Visible,
+                    syncBackendControlMode = false,
+                )
+                repository.sendControlMode(JetsonControlMode.EdgeDetect)
+            }
+
+            HeadsetControlMode.ThermalOverlay -> {
+                clearPendingHeadsetModeActivation(reason = "mode_request_thermal_overlay")
+                headsetEdgeDetectEnabled.value = false
+                applyPrimaryViewingMode(
+                    mode = ViewingMode.ThermalOverlay,
+                    syncBackendControlMode = true,
+                )
+            }
+
+            HeadsetControlMode.ThermalOnly -> {
+                clearPendingHeadsetModeActivation(reason = "mode_request_thermal_only")
+                headsetEdgeDetectEnabled.value = false
+                applyPrimaryViewingMode(
+                    mode = ViewingMode.ThermalOnly,
+                    syncBackendControlMode = true,
+                )
+            }
+        }
+    }
+
+    fun setHeadsetGain(value: Float) {
+        val clampedValue = value.coerceIn(0f, 1f)
+        Log.i("NevexXrStream", "FORCE CONTROL TRIGGER: gain=$clampedValue")
+        setContrast(value)
+    }
+
+    fun setHeadsetEdgeThreshold(value: Float) {
+        val clampedValue = value.coerceIn(0.10f, 0.95f)
+        Log.i("NevexXrStream", "FORCE CONTROL TRIGGER: edge_threshold=$clampedValue")
+        headsetEdgeThreshold.value = clampedValue
+        repository.queueControlEdgeThreshold(clampedValue)
+    }
+
+    fun nudgeHeadsetBrightness(delta: Float) {
+        setBrightness(menuState.value.settings.brightness + delta)
+    }
+
+    fun nudgeHeadsetGain(delta: Float) {
+        setHeadsetGain(menuState.value.settings.contrast + delta)
+    }
+
+    fun nudgeHeadsetEdgeThreshold(delta: Float) {
+        setHeadsetEdgeThreshold(headsetEdgeThreshold.value + delta)
+    }
+
+    fun resetHeadsetControlOverlay() {
+        headsetControlVisibility.value = false
+        soundManager.playBack()
     }
 
     fun setOverlayOpacity(value: Float) {
@@ -1555,19 +1740,31 @@ class NevexXrViewModel : ViewModel() {
     }
 
     fun setPrimaryViewingMode(mode: ViewingMode) {
-        applyPrimaryViewingMode(mode)
+        clearPendingHeadsetModeActivation(reason = "set_primary_viewing_mode")
+        headsetEdgeDetectEnabled.value = false
+        applyPrimaryViewingMode(
+            mode = mode,
+            syncBackendControlMode = true,
+        )
     }
 
     fun cyclePrimaryViewingMode(forward: Boolean = true) {
+        clearPendingHeadsetModeActivation(reason = "cycle_primary_viewing_mode")
+        headsetEdgeDetectEnabled.value = false
         val nextMode = if (forward) {
             menuState.value.displaySettings.primaryViewingMode().next()
         } else {
             menuState.value.displaySettings.primaryViewingMode().previous()
         }
-        applyPrimaryViewingMode(nextMode)
+        applyPrimaryViewingMode(
+            mode = nextMode,
+            syncBackendControlMode = true,
+        )
     }
 
     fun setThermalMode(mode: ThermalOverlayMode) {
+        clearPendingHeadsetModeActivation(reason = "set_thermal_mode")
+        headsetEdgeDetectEnabled.value = false
         if (menuState.value.displaySettings.thermalMode == mode) {
             syncThermalConfiguration()
             return
@@ -1599,6 +1796,8 @@ class NevexXrViewModel : ViewModel() {
     }
 
     fun setThermalPreviewModeEnabled(enabled: Boolean) {
+        clearPendingHeadsetModeActivation(reason = "set_thermal_preview_mode")
+        headsetEdgeDetectEnabled.value = false
         if (menuState.value.displaySettings.thermalPreviewModeEnabled == enabled) {
             syncThermalConfiguration()
             return
@@ -1659,6 +1858,8 @@ class NevexXrViewModel : ViewModel() {
     }
 
     fun setMissionProfile(profile: MissionProfile) {
+        clearPendingHeadsetModeActivation(reason = "set_mission_profile")
+        headsetEdgeDetectEnabled.value = false
         if (menuState.value.missionProfile == profile) {
             return
         }
@@ -1693,7 +1894,10 @@ class NevexXrViewModel : ViewModel() {
         syncThermalConfiguration()
     }
 
-    private fun applyPrimaryViewingMode(mode: ViewingMode) {
+    private fun applyPrimaryViewingMode(
+        mode: ViewingMode,
+        syncBackendControlMode: Boolean,
+    ) {
         val currentSettings = menuState.value.displaySettings
         val targetThermalMode = when (mode) {
             ViewingMode.Visible -> ThermalOverlayMode.Off
@@ -1707,6 +1911,9 @@ class NevexXrViewModel : ViewModel() {
             !currentSettings.thermalPreviewModeEnabled
         if (modeAlreadyApplied) {
             syncThermalConfiguration()
+            if (syncBackendControlMode) {
+                repository.sendControlMode(mode.toJetsonControlMode())
+            }
             return
         }
         soundManager.playClick()
@@ -1723,6 +1930,9 @@ class NevexXrViewModel : ViewModel() {
         }
         persistViewingPreferences()
         syncThermalConfiguration()
+        if (syncBackendControlMode) {
+            repository.sendControlMode(mode.toJetsonControlMode())
+        }
     }
 
     fun setThermalOffsetX(value: Float) {
@@ -2041,6 +2251,87 @@ class NevexXrViewModel : ViewModel() {
                 previousConnected = snapshot.connected
                 previousHasLiveFrame = snapshot.hasLiveFrame
             }
+        }
+    }
+
+    private fun observeHeadsetModeTransitions() {
+        viewModelScope.launch {
+            combine(
+                repository.frameState,
+                pendingHeadsetMode,
+                pendingHeadsetModeFrameFence,
+            ) { frameState, requestedMode, frameFence ->
+                Triple(frameState, requestedMode, frameFence)
+            }.collectLatest { (frameState, requestedMode, frameFence) ->
+                val mode = requestedMode ?: return@collectLatest
+                val frameId = frameState.frameId ?: return@collectLatest
+                if (!frameState.hasLiveFrame) {
+                    return@collectLatest
+                }
+                if (frameFence != null && frameId <= frameFence) {
+                    return@collectLatest
+                }
+                if (mode == HeadsetControlMode.EdgeDetect) {
+                    headsetEdgeDetectEnabled.value = true
+                    Log.i(
+                        "NevexXrUi",
+                        "XR EDGE READY success frameId=$frameId fenceFrameId=${frameFence ?: -1L}",
+                    )
+                }
+                Log.i(
+                    "NevexXrUi",
+                    "XR MODE ACTIVE mode=${mode.name} frameId=$frameId fenceFrameId=${frameFence ?: -1L}",
+                )
+                clearPendingHeadsetModeActivation(reason = "frame_ready")
+            }
+        }
+    }
+
+    private fun beginPendingHeadsetModeActivation(mode: HeadsetControlMode) {
+        pendingHeadsetModeTimeoutJob?.cancel()
+        pendingHeadsetModeTimeoutJob = null
+        val frameFence = repository.frameState.value.frameId
+        pendingHeadsetMode.value = mode
+        pendingHeadsetModeFrameFence.value = frameFence
+        Log.i(
+            "NevexXrUi",
+            "XR MODE TRANSITION holding normal visible branch mode=${mode.name} " +
+                "fenceFrameId=${frameFence ?: -1L}",
+        )
+        if (mode == HeadsetControlMode.EdgeDetect) {
+            pendingHeadsetModeTimeoutJob = viewModelScope.launch {
+                delay(EDGE_MODE_READY_TIMEOUT_MS)
+                if (pendingHeadsetMode.value != HeadsetControlMode.EdgeDetect) {
+                    return@launch
+                }
+                Log.w(
+                    "NevexXrUi",
+                    "XR EDGE READY timeout fenceFrameId=${pendingHeadsetModeFrameFence.value ?: -1L}",
+                )
+                Log.w(
+                    "NevexXrUi",
+                    "XR MODE FALLBACK keep_normal_visible mode=${mode.name}",
+                )
+                headsetEdgeDetectEnabled.value = false
+                clearPendingHeadsetModeActivation(reason = "edge_ready_timeout")
+                repository.sendControlMode(JetsonControlMode.Normal)
+            }
+        }
+    }
+
+    private fun clearPendingHeadsetModeActivation(reason: String) {
+        pendingHeadsetModeTimeoutJob?.cancel()
+        pendingHeadsetModeTimeoutJob = null
+        val requestedMode = pendingHeadsetMode.value
+        val frameFence = pendingHeadsetModeFrameFence.value
+        pendingHeadsetMode.value = null
+        pendingHeadsetModeFrameFence.value = null
+        if (requestedMode != null || frameFence != null) {
+            Log.i(
+                "NevexXrUi",
+                "XR MODE TRANSITION cleared reason=$reason " +
+                    "mode=${requestedMode?.name ?: "-"} fenceFrameId=${frameFence ?: -1L}",
+            )
         }
     }
 
@@ -2938,6 +3229,37 @@ private fun ThermalOverlayTransform.isDefaultCalibration(): Boolean {
 
 private fun Float.isNearZero(): Boolean {
     return absoluteValue <= THERMAL_ALIGNMENT_COMPARISON_EPSILON
+}
+
+private fun resolveHeadsetControlMode(
+    displaySettings: DisplaySettingsUiState,
+    edgeDetectEnabled: Boolean,
+): HeadsetControlMode {
+    val viewingMode = displaySettings.primaryViewingMode()
+    return when {
+        edgeDetectEnabled && viewingMode == ViewingMode.Visible -> HeadsetControlMode.EdgeDetect
+        viewingMode == ViewingMode.ThermalOverlay -> HeadsetControlMode.ThermalOverlay
+        viewingMode == ViewingMode.ThermalOnly -> HeadsetControlMode.ThermalOnly
+        else -> HeadsetControlMode.Normal
+    }
+}
+
+private fun ViewingMode.toJetsonControlMode(): JetsonControlMode {
+    return when (this) {
+        ViewingMode.Visible -> JetsonControlMode.Normal
+        ViewingMode.ThermalOverlay -> JetsonControlMode.ThermalOverlay
+        ViewingMode.ThermalOnly -> JetsonControlMode.ThermalOnly
+    }
+}
+
+private fun Float.toJetsonBrightness(): Float {
+    return (0.5f + (coerceIn(0f, 1f) * 1.5f))
+        .coerceIn(0.5f, 2.0f)
+}
+
+private fun Float.toJetsonGain(): Float {
+    return (0.5f + (coerceIn(0f, 1f) * 2.5f))
+        .coerceIn(0.5f, 3.0f)
 }
 
 private fun DisplaySettingsUiState.primaryViewingMode(): ViewingMode {

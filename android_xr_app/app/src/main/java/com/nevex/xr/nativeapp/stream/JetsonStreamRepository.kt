@@ -71,7 +71,7 @@ class JetsonStreamRepository(
     private companion object {
         const val TAG = "NevexXrStream"
         const val PERFORMANCE_LOG_INTERVAL_FRAMES = 300L
-        const val MAX_BUFFERED_BINARY_FRAMES = 3
+        const val MAX_BUFFERED_BINARY_FRAMES = 1
         const val FIRST_FRAME_ACTIVATION_TIMEOUT_MS = 3_500L
         const val HEALTHY_STARTUP_FIRST_FRAME_GRACE_MS = 500L
         const val ZOMBIE_SESSION_RECONNECT_DELAY_MS = 2_000L
@@ -81,6 +81,8 @@ class JetsonStreamRepository(
         const val IDLE_GAP_CORRELATION_THRESHOLD_NANOS = 4_000_000L
         const val PRESENT_INTERVAL_HISTOGRAM_MAX_BUCKET_MS = 50
         const val MAX_PENDING_STEREO_PAIR_SAMPLES = 128
+        const val CONTROL_SLIDER_DEBOUNCE_MS = 150L
+        const val MAX_ACCEPTABLE_FRAME_STALENESS_MS = 1_000L
 
         fun createDecodeDispatcher(): ExecutorCoroutineDispatcher {
             return Executors.newSingleThreadExecutor { runnable ->
@@ -109,6 +111,11 @@ class JetsonStreamRepository(
         val receivedAtElapsedNanos: Long,
         val androidReceiveWallClockMs: Long,
         val generation: Long,
+        val frameId: Long,
+        val senderSocketSendAtMs: Long?,
+        val previewReceivedMs: Long?,
+        val capturePtsMs: Long?,
+        val enqueueSequence: Long,
     )
 
     private enum class QueueDropStage(
@@ -134,12 +141,14 @@ class JetsonStreamRepository(
     private val bufferedBinaryFrames = ArrayDeque<QueuedBinaryFrame>(MAX_BUFFERED_BINARY_FRAMES)
     private val bufferedBinaryFramesLock = Any()
     private val binaryDrainRunning = AtomicBoolean(false)
+    private val binaryEnqueueSequence = AtomicLong(0L)
     private val instrumentationEnabled = AtomicBoolean(false)
     private val queuedFrameDropCount = AtomicLong(0L)
     private val droppedFrameCount = AtomicLong(0L)
     private val lastPublishedFrameId = AtomicLong(-1L)
     private val lastPresentedFrameId = AtomicLong(-1L)
     private val lastPerformanceLogFrameId = AtomicLong(-1L)
+    private val frameStateGeneration = AtomicLong(0L)
     private val firstQueueDropLogged = AtomicBoolean(false)
     private val lastQueueDropStage = AtomicReference<QueueDropStage?>(null)
     private val binaryFrameReceiveCount = AtomicLong(0L)
@@ -147,6 +156,7 @@ class JetsonStreamRepository(
     private val binaryFramePublishCount = AtomicLong(0L)
     private val bufferFullEvictionDropCount = AtomicLong(0L)
     private val overwriteDropCount = AtomicLong(0L)
+    private val minimumObservedFrameTransportAgeMs = AtomicLong(Long.MAX_VALUE)
     private val lastBufferedFrameCount = AtomicLong(0L)
     private val totalBufferedFrameCount = AtomicLong(0L)
     private val bufferedFrameSampleCount = AtomicLong(0L)
@@ -190,22 +200,28 @@ class JetsonStreamRepository(
     private var connectionGeneration: Long = 0L
     private var firstFrameActivationWatchdogJob: Job? = null
     private var pendingZombieSessionReconnectJob: Job? = null
+    private var pendingControlDebounceJob: Job? = null
     private val webSocketTraceSessionsLock = Any()
     private val webSocketTraceSessions = LinkedHashMap<Long, WebSocketTraceSession>()
+    private val controlMessageLock = Any()
+    private var desiredControlState = JetsonControlState()
+    private var pendingControlPatch = JetsonControlPatch()
+    private var lastSentControlState = JetsonControlState()
+    private var lastControlSendGeneration = -1L
 
     fun connect(endpoint: JetsonEndpoint) {
         cancelFirstFrameActivationWatchdog()
         cancelPendingZombieSessionReconnect()
+        cancelPendingControlDebounce()
         noteAppInitiatedSocketCancel(
             generation = connectionGeneration,
             reason = "connect_replaces_existing_socket",
         )
-        closeActiveSocket()
-        resetFrameState()
-        Log.i(TAG, "Connecting to ${endpoint.toWebSocketUrl()}")
-
         connectionGeneration += 1L
         val generation = connectionGeneration
+        closeActiveSocket()
+        resetFrameState(reason = "connect")
+        Log.i(TAG, "Connecting to ${endpoint.toWebSocketUrl()}")
         startWebSocketTraceSession(
             endpoint = endpoint,
             generation = generation,
@@ -231,13 +247,14 @@ class JetsonStreamRepository(
     fun disconnect() {
         cancelFirstFrameActivationWatchdog()
         cancelPendingZombieSessionReconnect()
+        cancelPendingControlDebounce()
         noteAppInitiatedSocketCancel(
             generation = connectionGeneration,
             reason = "disconnect_requested",
         )
         connectionGeneration += 1L
         closeActiveSocket()
-        resetFrameState()
+        resetFrameState(reason = "disconnect")
         Log.i(TAG, "Disconnect requested")
         _snapshot.update {
             it.copy(
@@ -302,12 +319,218 @@ class JetsonStreamRepository(
         lastPresentedFrameId.set(presentPathMetrics.currentLagAnchorFrameId())
     }
 
+    // Backend control sends intentionally reuse the existing live WebSocket so the trusted
+    // stereo receive/render pipeline remains untouched.
+    fun sendControlMode(mode: JetsonControlMode) {
+        Log.i(
+            TAG,
+            "DEBUG CONTROL CALL: mode=${mode.wireValue} generation=$connectionGeneration " +
+                "socketId=${activeSocket?.let(System::identityHashCode) ?: -1}",
+        )
+        synchronized(controlMessageLock) {
+            desiredControlState = desiredControlState.withMode(mode)
+        }
+        flushControlPatch(
+            patch = JetsonControlPatch(mode = mode),
+            reason = "mode",
+        )
+    }
+
+    fun queueControlBrightness(brightness: Float) {
+        Log.i(
+            TAG,
+            "DEBUG CONTROL CALL: brightness=$brightness generation=$connectionGeneration " +
+                "socketId=${activeSocket?.let(System::identityHashCode) ?: -1}",
+        )
+        val patch: JetsonControlPatch
+        synchronized(controlMessageLock) {
+            desiredControlState = desiredControlState.withBrightness(brightness)
+            pendingControlPatch = JetsonControlPatch()
+            patch = JetsonControlPatch(brightness = desiredControlState.brightness)
+        }
+        cancelPendingControlDebounce()
+        Log.i(TAG, "FORCE CONTROL IMMEDIATE: brightness patch=${patch.toJsonObject()}")
+        flushControlPatch(
+            patch = patch,
+            reason = "brightness_immediate",
+        )
+    }
+
+    fun queueControlGain(gain: Float) {
+        Log.i(
+            TAG,
+            "DEBUG CONTROL CALL: gain=$gain generation=$connectionGeneration " +
+                "socketId=${activeSocket?.let(System::identityHashCode) ?: -1}",
+        )
+        val patch: JetsonControlPatch
+        synchronized(controlMessageLock) {
+            desiredControlState = desiredControlState.withGain(gain)
+            pendingControlPatch = JetsonControlPatch()
+            patch = JetsonControlPatch(gain = desiredControlState.gain)
+        }
+        cancelPendingControlDebounce()
+        Log.i(TAG, "FORCE CONTROL IMMEDIATE: gain patch=${patch.toJsonObject()}")
+        flushControlPatch(
+            patch = patch,
+            reason = "gain_immediate",
+        )
+    }
+
+    fun queueControlEdgeThreshold(edgeThreshold: Float) {
+        Log.i(
+            TAG,
+            "DEBUG CONTROL CALL: edge_threshold=$edgeThreshold generation=$connectionGeneration " +
+                "socketId=${activeSocket?.let(System::identityHashCode) ?: -1}",
+        )
+        val patch: JetsonControlPatch
+        synchronized(controlMessageLock) {
+            desiredControlState = desiredControlState.withEdgeThreshold(edgeThreshold)
+            pendingControlPatch = JetsonControlPatch()
+            patch = JetsonControlPatch(edgeThreshold = desiredControlState.edgeThreshold)
+        }
+        cancelPendingControlDebounce()
+        Log.i(TAG, "FORCE CONTROL IMMEDIATE: edge_threshold patch=${patch.toJsonObject()}")
+        flushControlPatch(
+            patch = patch,
+            reason = "edge_threshold_immediate",
+        )
+    }
+
+    fun requestBackendSnapshot() {
+        Log.i(
+            TAG,
+            "DEBUG CONTROL CALL: snapshot generation=$connectionGeneration " +
+                "socketId=${activeSocket?.let(System::identityHashCode) ?: -1}",
+        )
+        sendOutboundJson(
+            message = JSONObject().put("type", "snapshot"),
+            reason = "snapshot",
+        )
+    }
+
     override fun close() {
         disconnect()
         scope.cancel()
         ownedDecodeDispatcher?.close()
         okHttpClient.dispatcher.executorService.shutdown()
         okHttpClient.connectionPool.evictAll()
+    }
+
+    private fun scheduleDebouncedControlFlush() {
+        cancelPendingControlDebounce()
+        val scheduledPatch = synchronized(controlMessageLock) { pendingControlPatch }
+        Log.i(
+            TAG,
+            "DEBUG CONTROL DEBOUNCE scheduled: reason=slider patch=${scheduledPatch.toJsonObject()} " +
+                "delayMs=$CONTROL_SLIDER_DEBOUNCE_MS generation=$connectionGeneration",
+        )
+        pendingControlDebounceJob = scope.launch {
+            delay(CONTROL_SLIDER_DEBOUNCE_MS)
+            val patch = synchronized(controlMessageLock) {
+                pendingControlPatch.also {
+                    pendingControlPatch = JetsonControlPatch()
+                }
+            }
+            Log.i(
+                TAG,
+                "DEBUG CONTROL DEBOUNCE flush: patch=${patch.toJsonObject()} generation=$connectionGeneration",
+            )
+            flushControlPatch(
+                patch = patch,
+                reason = "debounced_slider",
+            )
+        }
+    }
+
+    private fun cancelPendingControlDebounce() {
+        pendingControlDebounceJob?.cancel()
+        pendingControlDebounceJob = null
+    }
+
+    private fun flushDesiredControlStateForCurrentConnection(reason: String) {
+        val patch = synchronized(controlMessageLock) {
+            JetsonControlPatch(
+                mode = desiredControlState.mode,
+                brightness = desiredControlState.brightness,
+                gain = desiredControlState.gain,
+                edgeThreshold = desiredControlState.edgeThreshold,
+            )
+        }
+        flushControlPatch(
+            patch = patch,
+            reason = reason,
+        )
+    }
+
+    private fun flushControlPatch(
+        patch: JetsonControlPatch,
+        reason: String,
+    ) {
+        if (patch.isEmpty()) {
+            Log.i(TAG, "DEBUG CONTROL SKIP: empty patch reason=$reason generation=$connectionGeneration")
+            return
+        }
+        Log.i(
+            TAG,
+            "FORCE CONTROL FLUSH: reason=$reason patch=${patch.toJsonObject()} generation=$connectionGeneration",
+        )
+        if (sendOutboundJson(message = patch.toJsonObject(), reason = reason)) {
+            synchronized(controlMessageLock) {
+                lastSentControlState = lastSentControlState.applyPatch(patch)
+                lastControlSendGeneration = connectionGeneration
+            }
+            Log.i(
+                TAG,
+                "DEBUG CONTROL COMMIT: reason=$reason generation=$connectionGeneration " +
+                    "state=${lastSentControlState.toDebugString()}",
+            )
+        } else {
+            synchronized(controlMessageLock) {
+                pendingControlPatch = pendingControlPatch.merge(patch)
+            }
+            Log.w(
+                TAG,
+                "DEBUG CONTROL REQUEUE: reason=$reason generation=$connectionGeneration " +
+                    "patch=${patch.toJsonObject()}",
+            )
+        }
+    }
+
+    private fun sendOutboundJson(
+        message: JSONObject,
+        reason: String,
+    ): Boolean {
+        val payload = message.toString()
+        Log.i(TAG, "FORCE SEND ATTEMPT: $payload")
+        val socket = activeSocket
+        Log.i(
+            TAG,
+            "FORCE SEND CALLED: socket=$socket generation=$connectionGeneration " +
+                "connectedFlag=${_snapshot.value.connected}",
+        )
+        val connectedFlag = _snapshot.value.connected
+        Log.i(
+            TAG,
+            "DEBUG SEND: $payload reason=$reason generation=$connectionGeneration " +
+                "socketId=${socket?.let(System::identityHashCode) ?: -1} connectedFlag=$connectedFlag",
+        )
+        val sent = socket?.send(payload) == true
+        if (sent) {
+            Log.i(
+                TAG,
+                "DEBUG SEND RESULT: success reason=$reason generation=$connectionGeneration " +
+                    "socketId=${socket?.let(System::identityHashCode) ?: -1}",
+            )
+            Log.i(TAG, "Outbound $reason: $payload")
+        } else {
+            Log.w(
+                TAG,
+                "DEBUG SEND RESULT: failure reason=$reason generation=$connectionGeneration " +
+                    "socketId=${socket?.let(System::identityHashCode) ?: -1} connectedFlag=$connectedFlag",
+            )
+            Log.w(TAG, "Outbound $reason failed to queue")
+        }
+        return sent
     }
 
     private fun closeActiveSocket() {
@@ -522,6 +745,10 @@ class JetsonStreamRepository(
             }
         }
         if (shouldLog) {
+            Log.i(
+                TAG,
+                "XR FIRST FRAME RECEIVED bytes=$byteCount generation=$generation stale=$stale",
+            )
             logWebSocketTraceEvent(
                 generation = generation,
                 event = "first_binary_websocket_message",
@@ -580,6 +807,10 @@ class JetsonStreamRepository(
             }
         }
         if (shouldLog) {
+            Log.i(
+                TAG,
+                "XR FIRST FRAME DECODED frameId=$frameId bytes=$byteCount generation=$generation",
+            )
             logWebSocketTraceEvent(
                 generation = generation,
                 event = "first_binary_decode_success",
@@ -638,7 +869,11 @@ class JetsonStreamRepository(
         )
     }
 
-    private fun resetFrameState() {
+    private fun resetFrameState(
+        reason: String,
+    ) {
+        val previousFrameState = _frameState.value
+        val nextFrameStateGeneration = frameStateGeneration.incrementAndGet()
         receiveRateMeter.reset()
         binaryEnqueueRateMeter.reset()
         binaryDecodeRateMeter.reset()
@@ -654,6 +889,7 @@ class JetsonStreamRepository(
         binaryFramePublishCount.set(0L)
         bufferFullEvictionDropCount.set(0L)
         overwriteDropCount.set(0L)
+        minimumObservedFrameTransportAgeMs.set(Long.MAX_VALUE)
         lastBufferedFrameCount.set(0L)
         totalBufferedFrameCount.set(0L)
         bufferedFrameSampleCount.set(0L)
@@ -679,20 +915,32 @@ class JetsonStreamRepository(
         lastPublishWorkNanos.set(0L)
         totalPublishWorkNanos.set(0L)
         maxPublishWorkNanos.set(0L)
+        binaryEnqueueSequence.set(0L)
         lastBinaryEnqueueFps = null
         lastBinaryDecodeFps = null
         presentPathMetrics.reset()
         clearBufferedBinaryFrames()
         binaryFrameDecoder.resetMetrics()
         jsonStereoFrameDecoder.resetMetrics()
-        _frameState.value = StereoRenderableFrame()
+        _frameState.value = StereoRenderableFrame(streamGeneration = nextFrameStateGeneration)
+        Log.i(
+            TAG,
+            "XR RECONNECT RESET stale frame state: reason=$reason " +
+                "streamGeneration=$nextFrameStateGeneration " +
+                "previousFrameId=${previousFrameState.frameId ?: -1L} " +
+                "previousHasLiveFrame=${previousFrameState.hasLiveFrame} " +
+                "connectionGeneration=$connectionGeneration",
+        )
+        if (reason == "connect") {
+            Log.i(TAG, "XR BACKLOG RESET startup streamGeneration=$nextFrameStateGeneration")
+        }
     }
 
     private fun invalidateDisconnectedSession() {
         connectionGeneration += 1L
         activeSocket = null
         binaryDrainRunning.set(false)
-        resetFrameState()
+        resetFrameState(reason = "invalidate_disconnected_session")
     }
 
     private fun markStreamUnavailable(
@@ -709,7 +957,7 @@ class JetsonStreamRepository(
         if (invalidateSession) {
             invalidateDisconnectedSession()
         } else {
-            resetFrameState()
+            resetFrameState(reason = "mark_stream_unavailable:$lifecycle")
         }
         _snapshot.update { current ->
             current.copy(
@@ -748,7 +996,15 @@ class JetsonStreamRepository(
                     )
                     return
                 }
-                Log.i(TAG, "WebSocket opened for ${endpoint.toWebSocketUrl()}")
+                Log.i(
+                    TAG,
+                    "WebSocket opened for ${endpoint.toWebSocketUrl()} " +
+                        "generation=$generation socketId=${System.identityHashCode(webSocket)}",
+                )
+                Log.i(
+                    TAG,
+                    "SOCKET OPEN: ${System.identityHashCode(webSocket)} generation=$generation",
+                )
                 _snapshot.update {
                     it.copy(
                         endpoint = endpoint,
@@ -760,6 +1016,7 @@ class JetsonStreamRepository(
                         lastError = null,
                     )
                 }
+                flushDesiredControlStateForCurrentConnection(reason = "socket_open_sync")
                 startFirstFrameActivationWatchdog(
                     endpoint = endpoint,
                     generation = generation,
@@ -821,7 +1078,11 @@ class JetsonStreamRepository(
                 if (stale) {
                     return
                 }
-                Log.i(TAG, "WebSocket closing: code=$code reason=$reason")
+                Log.i(
+                    TAG,
+                    "WebSocket closing: code=$code reason=$reason " +
+                        "generation=$generation socketId=${System.identityHashCode(webSocket)}",
+                )
                 markStreamUnavailable(
                     lifecycle = JetsonLifecycle.Disconnected,
                     lifecycleText = "Connection closing",
@@ -844,7 +1105,11 @@ class JetsonStreamRepository(
                 if (stale) {
                     return
                 }
-                Log.i(TAG, "WebSocket closed: code=$code reason=$reason")
+                Log.i(
+                    TAG,
+                    "WebSocket closed: code=$code reason=$reason " +
+                        "generation=$generation socketId=${System.identityHashCode(webSocket)}",
+                )
                 markStreamUnavailable(
                     lifecycle = JetsonLifecycle.Disconnected,
                     lifecycleText = "Disconnected",
@@ -867,7 +1132,11 @@ class JetsonStreamRepository(
                 if (stale) {
                     return
                 }
-                Log.e(TAG, "WebSocket failure", t)
+                Log.e(
+                    TAG,
+                    "WebSocket failure generation=$generation socketId=${System.identityHashCode(webSocket)}",
+                    t,
+                )
                 markStreamUnavailable(
                     lifecycle = JetsonLifecycle.Error,
                     lifecycleText = "Connection failed",
@@ -1081,19 +1350,42 @@ class JetsonStreamRepository(
         receivedAtElapsedNanos: Long,
         androidReceiveWallClockMs: Long,
     ) {
+        val frameMetadata = try {
+            binaryFrameDecoder.peekFrameMetadata(frameBytes)
+        } catch (error: Throwable) {
+            publishDecodeFailure(error)
+            return
+        }
+        val staleFrameAgeMs = resolveFrameStalenessMs(
+            senderSocketSendAtMs = frameMetadata.senderSocketSendAtMs,
+            previewReceivedMs = frameMetadata.previewReceivedMs,
+            capturePtsMs = frameMetadata.capturePtsMs,
+            androidWallClockMs = androidReceiveWallClockMs,
+        )
+        if (staleFrameAgeMs != null && staleFrameAgeMs > MAX_ACCEPTABLE_FRAME_STALENESS_MS) {
+            queuedFrameDropCount.incrementAndGet()
+            if (shouldLogFrameTrace(frameMetadata.frameId)) {
+                Log.w(
+                    TAG,
+                    "XR FRAME DROP stale_before_decode frameId=${frameMetadata.frameId} " +
+                        "stalenessMs=$staleFrameAgeMs",
+                )
+            }
+            return
+        }
         binaryFrameReceiveCount.incrementAndGet()
         lastBinaryEnqueueFps = binaryEnqueueRateMeter.mark(nowMs = receivedAtElapsedNanos / 1_000_000L)
-        var evictedFrameAgeMs: Float? = null
+        val enqueueSequence = binaryEnqueueSequence.incrementAndGet()
+        var droppedPendingFrame: QueuedBinaryFrame? = null
         synchronized(bufferedBinaryFramesLock) {
             val bufferWasEmpty = bufferedBinaryFrames.isEmpty()
-            if (bufferedBinaryFrames.size >= MAX_BUFFERED_BINARY_FRAMES) {
-                val evictedFrame = bufferedBinaryFrames.removeFirst()
-                queuedFrameDropCount.incrementAndGet()
-                bufferFullEvictionDropCount.incrementAndGet()
-                lastQueueDropStage.set(QueueDropStage.PreDecodeBufferFullEviction)
-                evictedFrameAgeMs = nanosToMilliseconds(
-                    (receivedAtElapsedNanos - evictedFrame.receivedAtElapsedNanos).coerceAtLeast(0L),
-                )
+            if (bufferedBinaryFrames.isNotEmpty()) {
+                droppedPendingFrame = bufferedBinaryFrames.removeLast()
+                val additionallyBufferedFrames = bufferedBinaryFrames.size.toLong()
+                bufferedBinaryFrames.clear()
+                queuedFrameDropCount.addAndGet(1L + additionallyBufferedFrames)
+                overwriteDropCount.addAndGet(1L + additionallyBufferedFrames)
+                lastQueueDropStage.set(QueueDropStage.PreDecodeSupersededByNewerFrame)
             }
             bufferedBinaryFrames.addLast(
                 QueuedBinaryFrame(
@@ -1101,6 +1393,11 @@ class JetsonStreamRepository(
                     receivedAtElapsedNanos = receivedAtElapsedNanos,
                     androidReceiveWallClockMs = androidReceiveWallClockMs,
                     generation = generation,
+                    frameId = frameMetadata.frameId,
+                    senderSocketSendAtMs = frameMetadata.senderSocketSendAtMs,
+                    previewReceivedMs = frameMetadata.previewReceivedMs,
+                    capturePtsMs = frameMetadata.capturePtsMs,
+                    enqueueSequence = enqueueSequence,
                 ),
             )
             if (bufferWasEmpty && !binaryDrainRunning.get()) {
@@ -1108,11 +1405,14 @@ class JetsonStreamRepository(
             }
             recordBufferedFrameCountSampleLocked()
         }
-        if (evictedFrameAgeMs != null) {
-            maybeLogFirstQueueDrop(
-                stage = QueueDropStage.PreDecodeBufferFullEviction,
-                details = "droppedFrameAgeMs=${formatMetric(evictedFrameAgeMs)}",
-            )
+        droppedPendingFrame?.let { pendingFrame ->
+            if (shouldLogFrameTrace(pendingFrame.frameId)) {
+                Log.i(
+                    TAG,
+                    "XR FRAME DROP stale_before_decode frameId=${pendingFrame.frameId} " +
+                        "replacementFrameId=${frameMetadata.frameId}",
+                )
+            }
         }
         if (!binaryDrainRunning.compareAndSet(false, true)) {
             return
@@ -1176,6 +1476,36 @@ class JetsonStreamRepository(
                         )
                         throw error
                     }
+                    if (hasBufferedBinaryFrameNewerThan(nextFrame.enqueueSequence)) {
+                        queuedFrameDropCount.incrementAndGet()
+                        if (shouldLogFrameTrace(nextFrame.frameId)) {
+                            Log.i(
+                                TAG,
+                                "XR FRAME DROP superseded_during_decode frameId=${nextFrame.frameId}",
+                            )
+                        }
+                        continue
+                    }
+                    val decodedFrameStalenessMs = resolveFrameStalenessMs(
+                        senderSocketSendAtMs = decodedFrame.senderSocketSendAtMs,
+                        previewReceivedMs = decodedFrame.previewReceivedMs,
+                        capturePtsMs = decodedFrame.capturePtsMs,
+                        androidWallClockMs = System.currentTimeMillis(),
+                    )
+                    if (
+                        decodedFrameStalenessMs != null &&
+                        decodedFrameStalenessMs > MAX_ACCEPTABLE_FRAME_STALENESS_MS
+                    ) {
+                        queuedFrameDropCount.incrementAndGet()
+                        if (shouldLogFrameTrace(decodedFrame.frameId)) {
+                            Log.w(
+                                TAG,
+                                "XR FRAME DROP stale_before_decode frameId=${decodedFrame.frameId} " +
+                                    "stalenessMs=$decodedFrameStalenessMs",
+                            )
+                        }
+                        continue
+                    }
                     noteFirstBinaryDecodeSuccess(
                         generation = generation,
                         decodeFinishedAtElapsedNanos = SystemClock.elapsedRealtimeNanos(),
@@ -1215,15 +1545,34 @@ class JetsonStreamRepository(
         decodeIdleGapNanos: Long?,
     ) {
         if (isStale(generation)) {
+            if (frame.frameId % PERFORMANCE_LOG_INTERVAL_FRAMES == 0L) {
+                Log.i(
+                    TAG,
+                    "XR FRAME SKIPPED reason=stale_generation frameId=${frame.frameId} generation=$generation",
+                )
+            }
+            return
+        }
+        val latestPublishedFrameId = lastPublishedFrameId.get()
+        if (latestPublishedFrameId >= 0L && frame.frameId <= latestPublishedFrameId) {
+            if (shouldLogFrameTrace(frame.frameId)) {
+                Log.i(
+                    TAG,
+                    "XR FRAME DROP stale_before_decode frameId=${frame.frameId} " +
+                        "latestPublishedFrameId=$latestPublishedFrameId",
+                )
+            }
             return
         }
 
         val previousSnapshot = _snapshot.value
         val previousFrameState = _frameState.value
         val firstLiveFrame = !previousSnapshot.hasLiveFrame
+        val currentFrameStateGeneration = frameStateGeneration.get()
         val receiveFps = receiveRateMeter.mark()
         updateDroppedFrameCount(frame.frameId)
         val independentEyeBitmaps = frame.leftBitmap !== frame.rightBitmap
+        val shouldLogFrameTrace = firstLiveFrame || frame.frameId % PERFORMANCE_LOG_INTERVAL_FRAMES == 0L
 
         val publishWorkStartedNanos = SystemClock.elapsedRealtimeNanos()
         val decodeTimeMs = nanosToMilliseconds(decodeFinishedNanos - decodeStartedNanos)
@@ -1237,6 +1586,7 @@ class JetsonStreamRepository(
         )
         decodeToFrameStatePublishSampleCount.incrementAndGet()
         val nextFrameState = StereoRenderableFrame(
+            streamGeneration = currentFrameStateGeneration,
             frameId = frame.frameId,
             timestampMs = frame.timestampMs,
             capturePtsMs = frame.capturePtsMs,
@@ -1324,10 +1674,32 @@ class JetsonStreamRepository(
             durationNanos = SystemClock.elapsedRealtimeNanos() - publishWorkStartedNanos,
         )
         binaryFramePublishCount.incrementAndGet()
+        if (shouldLogFrameTrace) {
+            Log.i(
+                TAG,
+                "XR FRAME RECEIVED frameId=${frame.frameId} generation=$generation " +
+                    "queueWaitMs=${formatMetric(preDecodeQueueWaitNanos?.let(::nanosToMilliseconds))} " +
+                    "receivedAtElapsedNanos=${frame.receivedAtElapsedNanos}",
+            )
+            Log.i(
+                TAG,
+                "XR FRAME DECODED frameId=${frame.frameId} " +
+                    "generation=$generation " +
+                    "streamGeneration=$currentFrameStateGeneration " +
+                    "leftBitmapId=${System.identityHashCode(frame.leftBitmap)} " +
+                    "rightBitmapId=${System.identityHashCode(frame.rightBitmap)}",
+            )
+            Log.i(
+                TAG,
+                "XR FRAME PRESENT newest frameId=${frame.frameId} " +
+                    "generation=$generation streamGeneration=$currentFrameStateGeneration",
+            )
+        }
         if (firstLiveFrame) {
             Log.i(
                 TAG,
                 "First stereo frame rendered: frameId=${frame.frameId}, size=${frame.messageSizeBytes} bytes, " +
+                    "streamGeneration=$currentFrameStateGeneration, " +
                     "leftBitmapId=${System.identityHashCode(frame.leftBitmap)}, " +
                     "rightBitmapId=${System.identityHashCode(frame.rightBitmap)}, " +
                     "independentEyes=$independentEyeBitmaps",
@@ -1518,7 +1890,7 @@ class JetsonStreamRepository(
         connectionGeneration += 1L
         val reconnectGeneration = connectionGeneration
         closeActiveSocket()
-        resetFrameState()
+        resetFrameState(reason = "recover_zombie_session")
 
         _snapshot.value = currentSnapshot.copy(
             endpoint = endpoint,
@@ -1550,6 +1922,16 @@ class JetsonStreamRepository(
         bufferNonEmptyWhileDecodeIdleSinceNanos.set(0L)
     }
 
+    private fun hasBufferedBinaryFrameNewerThan(
+        enqueueSequence: Long,
+    ): Boolean {
+        synchronized(bufferedBinaryFramesLock) {
+            return bufferedBinaryFrames.lastOrNull()?.enqueueSequence?.let { latestSequence ->
+                latestSequence > enqueueSequence
+            } ?: false
+        }
+    }
+
     private fun pollBufferedBinaryFrame(): QueuedBinaryFrame? {
         synchronized(bufferedBinaryFramesLock) {
             if (bufferedBinaryFrames.isEmpty()) {
@@ -1576,6 +1958,28 @@ class JetsonStreamRepository(
             recordBufferedFrameCountSampleLocked()
             return nextFrame
         }
+    }
+
+    private fun resolveFrameStalenessMs(
+        senderSocketSendAtMs: Long?,
+        previewReceivedMs: Long?,
+        capturePtsMs: Long?,
+        androidWallClockMs: Long,
+    ): Long? {
+        val freshestKnownWallClockMs = senderSocketSendAtMs ?: previewReceivedMs ?: capturePtsMs
+        return freshestKnownWallClockMs?.let { timestampMs ->
+            val rawTransportAgeMs = androidWallClockMs - timestampMs
+            val baselineTransportAgeMs = minimumObservedFrameTransportAgeMs.updateAndGet { currentMinimum ->
+                minOf(currentMinimum, rawTransportAgeMs)
+            }
+            (rawTransportAgeMs - baselineTransportAgeMs).coerceAtLeast(0L)
+        }
+    }
+
+    private fun shouldLogFrameTrace(
+        frameId: Long,
+    ): Boolean {
+        return frameId <= 1L || frameId % PERFORMANCE_LOG_INTERVAL_FRAMES == 0L
     }
 
     private fun hasBufferedBinaryFrames(): Boolean {
@@ -2270,6 +2674,24 @@ private fun detectErrorZombieSignal(
 private fun JSONObject.optStringOrNull(name: String): String? {
     return optString(name)
         .takeIf(String::isNotBlank)
+}
+
+private fun JetsonControlPatch.toStatePatch(): JetsonControlState {
+    return JetsonControlState(
+        mode = mode,
+        brightness = brightness,
+        gain = gain,
+        edgeThreshold = edgeThreshold,
+    )
+}
+
+private fun JetsonControlState.applyPatch(patch: JetsonControlPatch): JetsonControlState {
+    return copy(
+        mode = patch.mode ?: mode,
+        brightness = patch.brightness ?: brightness,
+        gain = patch.gain ?: gain,
+        edgeThreshold = patch.edgeThreshold ?: edgeThreshold,
+    )
 }
 
 private fun String?.indicatesControlPlaneOnly(): Boolean {
