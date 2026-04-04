@@ -15,7 +15,10 @@ import {
   formatRecentCaptureEvent,
   shouldDropHeartbeat,
 } from "./fault_injection.mjs";
-import { createProtocolImagePayload } from "./frame_provider_support.mjs";
+import {
+  createImageFrameFromBuffer,
+  createProtocolImagePayload,
+} from "./frame_provider_support.mjs";
 import { encodeBinaryStereoFrameMessage } from "./jetson_binary_stereo_frame_message.mjs";
 import { parseSenderCliArgs } from "./sender_config.mjs";
 import { createThermalFrameProvider } from "./thermal/thermal_frame_provider_factory.mjs";
@@ -29,6 +32,31 @@ const SOCKET_BINARY_DEBUG_SAMPLE_LIMIT = 3;
 const SOCKET_CLOSE_REASON_PREVIEW_CHARS = 160;
 const SIGNAL_SHUTDOWN_FORCE_SOCKET_CLOSE_DELAY_MS = 1000;
 const SIGNAL_SHUTDOWN_GRACE_MS = 4000;
+const JETSON_FRAME_TIMING_LOG_INTERVAL_MS = 1000;
+const JETSON_BACKLOG_DETECTED_THRESHOLD_MS = 500;
+const JETSON_BACKLOG_SEVERE_THRESHOLD_MS = 1000;
+const JETSON_FRAME_TIMING_MAX_REASONABLE_MS = 60_000;
+const LOW_LATENCY_MODE_ENV_VAR = "NEVEX_XR_LOW_LATENCY_MODE";
+const SINGLE_EYE_MODE_ENV_VAR = "NEVEX_XR_SINGLE_EYE_MODE";
+const REQUIRE_APPSINK_LIVE_ENV_VAR = "NEVEX_XR_REQUIRE_APPSINK_LIVE";
+const REQUIRE_FRESH_FRAMES_ENV_VAR = "NEVEX_XR_REQUIRE_FRESH_FRAMES";
+const SINGLE_EYE_MODE_LEFT = "left";
+const SINGLE_EYE_MODE_RIGHT = "right";
+const JPEG_QUALITY_ENV_VAR = "NEVEX_XR_JPEG_QUALITY";
+const MAX_WIDTH_ENV_VAR = "NEVEX_XR_MAX_WIDTH";
+const MAX_HEIGHT_ENV_VAR = "NEVEX_XR_MAX_HEIGHT";
+const FORCE_MAX_FPS_ENV_VAR = "NEVEX_XR_FORCE_MAX_FPS";
+const LOW_LATENCY_DEFAULT_FPS_CAP = 30;
+const LOW_LATENCY_CAPTURE_STALL_THRESHOLD_MS = 300;
+const DEFAULT_CAPTURE_STALL_THRESHOLD_MS = 750;
+const GAIN_CHANGE_STALL_WINDOW_MS = 3000;
+const LOW_LATENCY_SOURCE_STATUS_INTERVAL_MS = 1000;
+const SUPPRESSED_EYE_PLACEHOLDER_WIDTH = 2;
+const SUPPRESSED_EYE_PLACEHOLDER_HEIGHT = 2;
+const SUPPRESSED_EYE_PLACEHOLDER_BYTES = Buffer.from(
+  "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABQODxIPDRQSEBIXFRQYHjIhHhwcHj0sLiQySUBMS0dARkVQWnNiUFVtVkVGZIhlbXd7gYKBTmCNl4x9lnN+gXz/2wBDARUXFx4aHjshITt8U0ZTfHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHz/wAARCAACAAIDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDjKKKKAP/Z",
+  "base64",
+);
 const SOURCE_STATUS_CAMERA_TELEMETRY_NON_NEGATIVE_NUMBER_FIELDS = new Set([
   "capturesAttempted",
   "capturesSucceeded",
@@ -350,6 +378,13 @@ async function handleClientConnection(options) {
     previewRuntimeSession?.irIlluminatorController ??
     createIrIlluminatorController(config);
   const reusedWarmPreviewSession = Boolean(previewAccess.reusedPreviewRuntimeSession);
+  const lowLatencyModeEnabled = envVarEnabled(LOW_LATENCY_MODE_ENV_VAR);
+  const singleEyeMode = resolveSingleEyeMode();
+  const requireAppsinkLive = envVarEnabled(REQUIRE_APPSINK_LIVE_ENV_VAR);
+  const requireFreshFrames = envVarEnabled(REQUIRE_FRESH_FRAMES_ENV_VAR);
+  const forcedMaxFps = resolveForcedMaxFps({
+    lowLatencyModeEnabled,
+  });
   let sequence = 0;
   let frameId = 0;
   let frameTimer;
@@ -364,6 +399,19 @@ async function handleClientConnection(options) {
   let lastSenderFrameReadyAtMs;
   let senderObservedSendFps;
   let lastPreviewFrameIdSent;
+  let lastFrameTimingLogAtMs;
+  let supersededBeforeEncodeDropCount = 0;
+  let supersededDuringEncodeDropCount = 0;
+  let prePublishDropCount = 0;
+  let backlogDetectedCount = 0;
+  let backlogSevereCount = 0;
+  let captureStallCount = 0;
+  let captureStallActive = false;
+  let captureStallDetectedAtMs;
+  let lastCaptureTsMsSeen;
+  let lastCaptureTsAdvancedAtMs;
+  let lastGainChangeAtMs;
+  let lastLowLatencySourceStatusAtMs;
   let previewOwnerClaimed = previewAccess.previewOwnerClaimed;
   const connectionStartedAtMs = Date.now();
   const socketBinaryDebug = {
@@ -403,6 +451,36 @@ async function handleClientConnection(options) {
     return Math.max(0, Math.round(timestampMs - connectionStartedAtMs));
   };
 
+  if (typeof forcedMaxFps === "number" && Number.isFinite(forcedMaxFps)) {
+    console.log(
+      `[sender-latency] forced max fps active for ${remoteLabel}: ${forcedMaxFps.toFixed(2)} via ${FORCE_MAX_FPS_ENV_VAR}`,
+    );
+  }
+  if (lowLatencyModeEnabled) {
+    console.log(
+      `[sender-latency] JETSON LOW LATENCY MODE enabled for ${remoteLabel}: fps_cap=${
+        typeof forcedMaxFps === "number" ? forcedMaxFps : "-"
+      } jpeg_quality=${process.env[JPEG_QUALITY_ENV_VAR] ?? "auto"} max_width=${
+        process.env[MAX_WIDTH_ENV_VAR] ?? "auto"
+      } max_height=${process.env[MAX_HEIGHT_ENV_VAR] ?? "auto"}`,
+    );
+  }
+  if (singleEyeMode) {
+    console.log(
+      `[sender-latency] JETSON SINGLE EYE MODE enabled eye=${singleEyeMode} for ${remoteLabel}`,
+    );
+  }
+  if (requireAppsinkLive) {
+    console.log(
+      `[sender-live-path] JETSON LIVE PATH REQUIRE_APPSINK enabled env=${REQUIRE_APPSINK_LIVE_ENV_VAR} for ${remoteLabel}`,
+    );
+  }
+  if (requireFreshFrames) {
+    console.log(
+      `[sender-preview-freshness] JETSON REQUIRE FRESH FRAMES enabled env=${REQUIRE_FRESH_FRAMES_ENV_VAR} for ${remoteLabel}`,
+    );
+  }
+
   const truncateSocketDebugText = (value) => {
     if (typeof value !== "string" || value.length === 0) {
       return "-";
@@ -435,6 +513,353 @@ async function handleClientConnection(options) {
     return 0;
   };
 
+  const resolveLatestGeneratedPreviewFrameId = () => {
+    if (!frameProvider || typeof frameProvider.getStatus !== "function") {
+      return undefined;
+    }
+
+    const providerStatus = frameProvider.getStatus();
+    const latestPreviewFrameId = resolveFiniteNumberMetadata(
+      providerStatus?.previewLatestFrameId,
+      providerStatus?.previewLastAvailableFrameId,
+    );
+    return latestPreviewFrameId === undefined
+      ? undefined
+      : Math.max(0, Math.round(latestPreviewFrameId));
+  };
+
+  const resolveProviderCaptureTsMs = (providerFrame) => {
+    if (!providerFrame || typeof providerFrame !== "object") {
+      return undefined;
+    }
+
+    const extras =
+      providerFrame.extras && typeof providerFrame.extras === "object"
+        ? providerFrame.extras
+        : {};
+    return resolveFiniteNumberMetadata(
+      extras.captureTsMs,
+      extras.capture_ts_ms,
+      extras.capturePtsMs,
+      extras.previewCapturePtsMs,
+      extras.previewLeftReceivedAtMs,
+      extras.previewRightReceivedAtMs,
+      extras.previewReceivedMs,
+      extras.previewPairTimestampMs,
+      providerFrame.timestampMs,
+    );
+  };
+
+  const buildSuppressedEyeFrame = (eye) => {
+    const eyeLabel = eye === "left" ? "LEFT" : "RIGHT";
+    return createImageFrameFromBuffer({
+      bytes: SUPPRESSED_EYE_PLACEHOLDER_BYTES,
+      mimeType: "image/jpeg",
+      width: SUPPRESSED_EYE_PLACEHOLDER_WIDTH,
+      height: SUPPRESSED_EYE_PLACEHOLDER_HEIGHT,
+      sourceLabel: `suppressed-${eye}.jpg`,
+      title: "Low-latency single-eye placeholder",
+      markerText: `${eyeLabel} SUPPRESSED`,
+      backgroundHex: "#000000",
+      accentHex: "#202020",
+      metadata: {
+        eye,
+        suppressedBySingleEyeMode: true,
+      },
+    });
+  };
+
+  const applySingleEyeModeToProviderFrame = (providerFrame) => {
+    if (!singleEyeMode || !providerFrame?.left || !providerFrame?.right) {
+      return providerFrame;
+    }
+
+    const selectedEyeFrame =
+      singleEyeMode === SINGLE_EYE_MODE_LEFT
+        ? providerFrame.left
+        : providerFrame.right;
+    const leftFrame =
+      singleEyeMode === SINGLE_EYE_MODE_LEFT
+        ? selectedEyeFrame
+        : buildSuppressedEyeFrame("left");
+    const rightFrame =
+      singleEyeMode === SINGLE_EYE_MODE_RIGHT
+        ? selectedEyeFrame
+        : buildSuppressedEyeFrame("right");
+    return {
+      ...providerFrame,
+      tags: [...(providerFrame.tags ?? []), `single_eye:${singleEyeMode}`],
+      extras: {
+        ...(providerFrame.extras ?? {}),
+        singleEyeMode,
+        lowLatencyMode: lowLatencyModeEnabled,
+      },
+      left: leftFrame,
+      right: rightFrame,
+    };
+  };
+
+  const maybeSendPerFrameSourceStatus = (nextFrameId, providerFrame) => {
+    if (
+      lowLatencyModeEnabled &&
+      typeof lastLowLatencySourceStatusAtMs === "number" &&
+      Date.now() - lastLowLatencySourceStatusAtMs <
+        LOW_LATENCY_SOURCE_STATUS_INTERVAL_MS
+    ) {
+      return;
+    }
+    lastLowLatencySourceStatusAtMs = Date.now();
+    sendSourceStatus(
+      {
+        lastFrameId: nextFrameId,
+        lastTimestampMs: providerFrame.timestampMs,
+      },
+      providerFrame.timestampMs,
+    );
+  };
+
+  const resetPreviewBacklog = ({ reason, previewFrameId, captureTsMs }) => {
+    if (frameProvider && typeof frameProvider.resetPreviewBacklog === "function") {
+      try {
+        frameProvider.resetPreviewBacklog({
+          reason,
+          previewFrameId,
+          captureTsMs,
+        });
+      } catch (error) {
+        console.warn(
+          `[sender-latency] JETSON BACKLOG RESET failure reason=${reason} error="${
+            error instanceof Error ? error.message : String(error)
+          }"`,
+        );
+      }
+    }
+    console.warn(
+      `[sender-latency] JETSON BACKLOG RESET ${reason} preview_frame_id=${
+        previewFrameId ?? "-"
+      } capture_ts_ms=${captureTsMs ?? "-"}`,
+    );
+  };
+
+  const maybeHandleCaptureStall = ({
+    previewFrameId,
+    captureTsMs,
+    senderFrameReadyAtMs,
+  }) => {
+    if (typeof captureTsMs !== "number" || !Number.isFinite(captureTsMs)) {
+      return false;
+    }
+
+    if (captureTsMs !== lastCaptureTsMsSeen) {
+      if (captureStallActive) {
+        console.warn(
+          `[sender-latency] JETSON CAPTURE RECOVERY capture_ts_ms=${captureTsMs} preview_frame_id=${
+            previewFrameId ?? "-"
+          } stall_ms=${Math.max(
+            0,
+            senderFrameReadyAtMs - (captureStallDetectedAtMs ?? senderFrameReadyAtMs),
+          )}`,
+        );
+      }
+      captureStallActive = false;
+      captureStallDetectedAtMs = undefined;
+      lastCaptureTsMsSeen = captureTsMs;
+      lastCaptureTsAdvancedAtMs = senderFrameReadyAtMs;
+      return false;
+    }
+
+    const stallAgeMs = Math.max(
+      0,
+      senderFrameReadyAtMs - (lastCaptureTsAdvancedAtMs ?? senderFrameReadyAtMs),
+    );
+    const stallThresholdMs = lowLatencyModeEnabled
+      ? LOW_LATENCY_CAPTURE_STALL_THRESHOLD_MS
+      : DEFAULT_CAPTURE_STALL_THRESHOLD_MS;
+    if (!captureStallActive && stallAgeMs < stallThresholdMs) {
+      return false;
+    }
+
+    const resetReason =
+      typeof lastGainChangeAtMs === "number" &&
+      senderFrameReadyAtMs - lastGainChangeAtMs <= GAIN_CHANGE_STALL_WINDOW_MS
+        ? "gain_change"
+        : "capture_stall";
+    if (!captureStallActive) {
+      captureStallActive = true;
+      captureStallDetectedAtMs = senderFrameReadyAtMs;
+      captureStallCount += 1;
+      console.warn(
+        `[sender-latency] JETSON CAPTURE STALL detected preview_frame_id=${
+          previewFrameId ?? "-"
+        } capture_ts_ms=${captureTsMs} stall_ms=${stallAgeMs} reason=${resetReason}`,
+      );
+      resetPreviewBacklog({
+        reason: resetReason,
+        previewFrameId,
+        captureTsMs,
+      });
+    }
+    return true;
+  };
+
+  const annotateStereoFrameEnvelopeLatency = (envelope, timingFields = {}) => {
+    if (!envelope || envelope.messageType !== "stereo_frame") {
+      return envelope;
+    }
+
+    const payload = envelope.payload;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return envelope;
+    }
+
+    const existingExtras =
+      payload.extras && typeof payload.extras === "object" && !Array.isArray(payload.extras)
+        ? payload.extras
+        : {};
+    const nextExtras = {
+      ...existingExtras,
+    };
+    const assignTimingField = (camelKey, snakeKey, value) => {
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        return;
+      }
+      payload[camelKey] = value;
+      payload[snakeKey] = value;
+      nextExtras[camelKey] = value;
+      nextExtras[snakeKey] = value;
+    };
+
+    assignTimingField("captureTsMs", "capture_ts_ms", timingFields.captureTsMs);
+    assignTimingField(
+      "encodeStartTsMs",
+      "encode_start_ts_ms",
+      timingFields.encodeStartTsMs,
+    );
+    assignTimingField(
+      "encodeEndTsMs",
+      "encode_end_ts_ms",
+      timingFields.encodeEndTsMs,
+    );
+    assignTimingField("publishTsMs", "publish_ts_ms", timingFields.publishTsMs);
+    payload.extras = nextExtras;
+    return envelope;
+  };
+
+  const maybeLogJetsonFrameTiming = ({
+    frameId: timingFrameId,
+    previewFrameId,
+    latestGeneratedPreviewFrameId,
+    captureTsMs,
+    encodeStartTsMs,
+    encodeEndTsMs,
+    publishTsMs,
+    dropped = false,
+    dropReason,
+  }) => {
+    if (
+      typeof captureTsMs !== "number" ||
+      !Number.isFinite(captureTsMs) ||
+      typeof encodeStartTsMs !== "number" ||
+      !Number.isFinite(encodeStartTsMs) ||
+      typeof encodeEndTsMs !== "number" ||
+      !Number.isFinite(encodeEndTsMs) ||
+      typeof publishTsMs !== "number" ||
+      !Number.isFinite(publishTsMs)
+    ) {
+      return;
+    }
+
+    const captureToEncode = Math.max(0, encodeStartTsMs - captureTsMs);
+    const encodeTime = Math.max(0, encodeEndTsMs - encodeStartTsMs);
+    const encodeToPublish = Math.max(0, publishTsMs - encodeEndTsMs);
+    const totalPreNetwork = Math.max(0, publishTsMs - captureTsMs);
+    if (totalPreNetwork > JETSON_FRAME_TIMING_MAX_REASONABLE_MS) {
+      return;
+    }
+    if (totalPreNetwork > JETSON_BACKLOG_SEVERE_THRESHOLD_MS) {
+      backlogSevereCount += 1;
+      console.warn(
+        `[sender-latency] JETSON BACKLOG SEVERE frameId=${timingFrameId ?? "-"} preview_frame_id=${
+          previewFrameId ?? "-"
+        } total_pre_network=${totalPreNetwork}ms latest_preview_frame_id=${
+          latestGeneratedPreviewFrameId ?? "-"
+        } severe_count=${backlogSevereCount}`,
+      );
+    } else if (totalPreNetwork > JETSON_BACKLOG_DETECTED_THRESHOLD_MS) {
+      backlogDetectedCount += 1;
+      console.warn(
+        `[sender-latency] JETSON BACKLOG DETECTED frameId=${timingFrameId ?? "-"} preview_frame_id=${
+          previewFrameId ?? "-"
+        } total_pre_network=${totalPreNetwork}ms latest_preview_frame_id=${
+          latestGeneratedPreviewFrameId ?? "-"
+        } detected_count=${backlogDetectedCount}`,
+      );
+    }
+
+    if (
+      !dropped &&
+      typeof lastFrameTimingLogAtMs === "number" &&
+      publishTsMs - lastFrameTimingLogAtMs < JETSON_FRAME_TIMING_LOG_INTERVAL_MS &&
+      totalPreNetwork <= JETSON_BACKLOG_DETECTED_THRESHOLD_MS
+    ) {
+      return;
+    }
+
+    lastFrameTimingLogAtMs = publishTsMs;
+    console.log(
+      `[sender-latency] JETSON FRAME TIMING frameId=${timingFrameId ?? "-"} preview_frame_id=${
+        previewFrameId ?? "-"
+      } capture_to_encode=${captureToEncode}ms encode_time=${encodeTime}ms encode_to_publish=${encodeToPublish}ms total_pre_network=${totalPreNetwork}ms latest_preview_frame_id=${
+        latestGeneratedPreviewFrameId ?? "-"
+      } dropped=${dropped ? dropReason ?? "yes" : "no"}`,
+    );
+  };
+
+  const logJetsonLatencySummary = () => {
+    console.log(
+      `[sender-latency] summary for ${remoteLabel}: dropped_before_encode=${supersededBeforeEncodeDropCount} dropped_during_encode=${supersededDuringEncodeDropCount} dropped_pre_publish=${prePublishDropCount} backlog_detected=${backlogDetectedCount} backlog_severe=${backlogSevereCount} capture_stall_count=${captureStallCount}`,
+    );
+  };
+
+  const logSupersededFrameDrop = ({
+    reason,
+    frameId: droppedFrameId,
+    previewFrameId,
+    latestGeneratedPreviewFrameId,
+    captureTsMs,
+    encodeStartTsMs,
+    encodeEndTsMs,
+    publishTsMs,
+  }) => {
+    if (reason === "superseded_before_encode") {
+      supersededBeforeEncodeDropCount += 1;
+    } else if (reason === "superseded_during_encode") {
+      supersededDuringEncodeDropCount += 1;
+    } else {
+      prePublishDropCount += 1;
+    }
+    const totalDrops =
+      supersededBeforeEncodeDropCount +
+      supersededDuringEncodeDropCount +
+      prePublishDropCount;
+    console.warn(
+      `[sender-latency] JETSON FRAME DROP ${reason} frameId=${droppedFrameId ?? "-"} preview_frame_id=${
+        previewFrameId ?? "-"
+      } latest_preview_frame_id=${latestGeneratedPreviewFrameId ?? "-"} total_drops=${totalDrops}`,
+    );
+    maybeLogJetsonFrameTiming({
+      frameId: droppedFrameId,
+      previewFrameId,
+      latestGeneratedPreviewFrameId,
+      captureTsMs,
+      encodeStartTsMs,
+      encodeEndTsMs,
+      publishTsMs,
+      dropped: true,
+      dropReason: reason,
+    });
+  };
+
   const logSocketBinaryDebug = (label, fields = []) => {
     console.log(
       `[sender-binary-debug] ${label} for ${remoteLabel}: ${fields.join(" ")}`.trim(),
@@ -448,6 +873,44 @@ async function handleClientConnection(options) {
       `capture_health=${providerStatus.captureHealthState ?? "-"}`,
       `status="${truncateSocketDebugText(providerStatus.detailText)}"`,
     ]);
+  };
+
+  const resolveConfiguredLivePathSource = (providerStatus) => {
+    if (config.provider === "camera" && config.captureBackend === "jetson") {
+      if (!config.jetsonPreviewEnabled) {
+        return "control_plane";
+      }
+      return providerStatus?.previewFallbackActive ? "fallback" : "real_live";
+    }
+    if (providerStatus?.replayFrameCount || config.provider === "replay") {
+      return "replay";
+    }
+    if (config.provider === "camera") {
+      return "snapshot";
+    }
+    return "fallback";
+  };
+
+  const logLivePathDebug = (providerStatus) => {
+    console.log(
+      `[sender-live-path] JETSON LIVE PATH backend=${config.captureBackend} frame_provider=${
+        frameProvider?.constructor?.name ?? "unknown"
+      } image_mode=${config.imageMode} low_latency_mode=${
+        lowLatencyModeEnabled ? "enabled" : "disabled"
+      } single_eye_mode=${singleEyeMode ?? "off"} source=${resolveConfiguredLivePathSource(
+        providerStatus,
+      )} capture_transport=${providerStatus?.previewCaptureTransport ?? "-"} fallback_active=${
+        providerStatus?.previewFallbackActive === true ? "yes" : "no"
+      } require_appsink_live=${requireAppsinkLive ? "enabled" : "disabled"} require_fresh_frames=${
+        requireFreshFrames || providerStatus?.previewRequireFreshFrames === true
+          ? "enabled"
+          : "disabled"
+      } preview_output=${providerStatus?.previewOutputWidth ?? "-"}x${
+        providerStatus?.previewOutputHeight ?? "-"
+      } jpeg_quality=${providerStatus?.previewJpegQuality ?? "-"} profile=${
+        providerStatus?.runtimeProfileName ?? config.jetsonRuntimeProfile ?? "-"
+      }`,
+    );
   };
 
   const recordJsonSendSuccess = (envelope, byteSize) => {
@@ -734,22 +1197,104 @@ async function handleClientConnection(options) {
     });
   };
 
-  const sendBinaryStereoFrameEnvelope = (envelope, providerFrame) => {
+  const sendBinaryStereoFrameEnvelope = (envelope, providerFrame, options = {}) => {
     if (socket.readyState !== WebSocket.OPEN) {
-      return;
+      return { sent: false, dropped: false };
     }
 
+    const previewFrameId =
+      typeof options.previewFrameId === "number" && Number.isFinite(options.previewFrameId)
+        ? options.previewFrameId
+        : undefined;
+    const captureTsMs = resolveFiniteNumberMetadata(
+      options.captureTsMs,
+      resolveProviderCaptureTsMs(providerFrame),
+    );
+    const encodeStartTsMs = Date.now();
     annotateStereoFrameEnvelopeSendAt(envelope);
     const binaryMessage = encodeBinaryStereoFrameMessage({
       envelope,
       leftImageBytes: providerFrame.left.bytes,
       rightImageBytes: providerFrame.right.bytes,
     });
+    const encodeEndTsMs = Date.now();
+    const latestGeneratedPreviewFrameIdAfterEncode =
+      resolveLatestGeneratedPreviewFrameId();
+    if (
+      typeof previewFrameId === "number" &&
+      typeof latestGeneratedPreviewFrameIdAfterEncode === "number" &&
+      previewFrameId < latestGeneratedPreviewFrameIdAfterEncode
+    ) {
+      logSupersededFrameDrop({
+        reason: "superseded_during_encode",
+        frameId: options.frameId,
+        previewFrameId,
+        latestGeneratedPreviewFrameId:
+          latestGeneratedPreviewFrameIdAfterEncode,
+        captureTsMs,
+        encodeStartTsMs,
+        encodeEndTsMs,
+        publishTsMs: encodeEndTsMs,
+      });
+      return { sent: false, dropped: true, reason: "superseded_during_encode" };
+    }
+    const publishAttemptTsMs = Date.now();
+    const latestGeneratedPreviewFrameIdBeforePublish =
+      resolveLatestGeneratedPreviewFrameId();
+    if (
+      typeof previewFrameId === "number" &&
+      typeof latestGeneratedPreviewFrameIdBeforePublish === "number" &&
+      previewFrameId < latestGeneratedPreviewFrameIdBeforePublish
+    ) {
+      logSupersededFrameDrop({
+        reason: "superseded_pre_publish",
+        frameId: options.frameId,
+        previewFrameId,
+        latestGeneratedPreviewFrameId:
+          latestGeneratedPreviewFrameIdBeforePublish,
+        captureTsMs,
+        encodeStartTsMs,
+        encodeEndTsMs,
+        publishTsMs: publishAttemptTsMs,
+      });
+      return { sent: false, dropped: true, reason: "superseded_pre_publish" };
+    }
+    maybeLogJetsonFrameTiming({
+      frameId: options.frameId,
+      previewFrameId,
+      latestGeneratedPreviewFrameId: latestGeneratedPreviewFrameIdBeforePublish,
+      captureTsMs,
+      encodeStartTsMs,
+      encodeEndTsMs,
+      publishTsMs: publishAttemptTsMs,
+    });
     const binarySendAttempt = recordBinarySendAttempt(
       envelope,
       providerFrame,
       binaryMessage.byteLength,
     );
+    const bufferedAmount = socket.bufferedAmount ?? 0;
+    const maxBufferedBytes = Math.max(
+      config.maxRecommendedPayloadBytes,
+      binaryMessage.byteLength,
+    );
+    if (lowLatencyModeEnabled && bufferedAmount > maxBufferedBytes) {
+      logSupersededFrameDrop({
+        reason: "superseded_pre_publish",
+        frameId: options.frameId,
+        previewFrameId,
+        latestGeneratedPreviewFrameId: latestGeneratedPreviewFrameIdBeforePublish,
+        captureTsMs,
+        encodeStartTsMs,
+        encodeEndTsMs,
+        publishTsMs: publishAttemptTsMs,
+      });
+      return {
+        sent: false,
+        dropped: true,
+        reason: "superseded_pre_publish",
+      };
+    }
     warnIfPayloadOversize(binaryMessage.byteLength);
     socket.send(
       binaryMessage,
@@ -765,6 +1310,13 @@ async function handleClientConnection(options) {
         recordBinarySendSuccess(binarySendAttempt);
       },
     );
+    return {
+      sent: true,
+      dropped: false,
+      encodeStartTsMs,
+      encodeEndTsMs,
+      publishTsMs: publishAttemptTsMs,
+    };
   };
 
   const nextSequence = () => {
@@ -787,6 +1339,7 @@ async function handleClientConnection(options) {
     }
 
     shutdownLogEmitted = true;
+    logJetsonLatencySummary();
     if (error) {
       console.error(`[sender-prototype] socket error for ${remoteLabel}:`, error);
       return;
@@ -1021,6 +1574,7 @@ async function handleClientConnection(options) {
         return undefined;
       }
       const senderFrameReadyAtMs = Date.now();
+      const captureTsMs = resolveProviderCaptureTsMs(providerFrame);
       senderObservedSendFps = updateObservedFpsEstimate({
         previousEstimate: senderObservedSendFps,
         previousTimestampMs: lastSenderFrameReadyAtMs,
@@ -1043,44 +1597,140 @@ async function handleClientConnection(options) {
         Number.isFinite(previewFrameIdDeltaFromPreviousSend)
           ? Math.max(0, previewFrameIdDeltaFromPreviousSend - 1)
           : undefined;
-      if (typeof previewFrameId === "number") {
-        lastPreviewFrameIdSent = previewFrameId;
+      if (
+        maybeHandleCaptureStall({
+          previewFrameId,
+          captureTsMs,
+          senderFrameReadyAtMs,
+        })
+      ) {
+        return null;
       }
-      frameId += 1;
-      sendSourceStatus(
-        {
-          lastFrameId: frameId,
-          lastTimestampMs: providerFrame.timestampMs,
-        },
-        providerFrame.timestampMs,
-      );
-      const senderEnvelopeBuiltAtMs = Date.now();
+      const outputProviderFrame = applySingleEyeModeToProviderFrame(providerFrame);
+      const latestGeneratedPreviewFrameIdBeforeEncode =
+        resolveLatestGeneratedPreviewFrameId();
+      const tentativeFrameId = frameId + 1;
+      if (
+        typeof previewFrameId === "number" &&
+        typeof latestGeneratedPreviewFrameIdBeforeEncode === "number" &&
+        previewFrameId < latestGeneratedPreviewFrameIdBeforeEncode
+      ) {
+        logSupersededFrameDrop({
+          reason: "superseded_before_encode",
+          frameId: tentativeFrameId,
+          previewFrameId,
+          latestGeneratedPreviewFrameId: latestGeneratedPreviewFrameIdBeforeEncode,
+          captureTsMs,
+          encodeStartTsMs: senderFrameReadyAtMs,
+          encodeEndTsMs: senderFrameReadyAtMs,
+          publishTsMs: senderFrameReadyAtMs,
+        });
+        return null;
+      }
       const stereoFrameEnvelope = buildStereoFrameEnvelope(
         createStereoFramePayload({
           config,
-          frameId,
-          providerFrame,
+          frameId: tentativeFrameId,
+          providerFrame: outputProviderFrame,
           thermalFrame,
           thermalStatus: thermalFrameProvider?.getStatus(),
           additionalExtras: {
             senderFrameReadyAtMs,
-            senderEnvelopeBuiltAtMs,
             senderObservedSendFps,
             previewFrameIdDeltaFromPreviousSend,
             previewFrameGapFromPreviousSend,
+            lowLatencyMode: lowLatencyModeEnabled,
+            ...(singleEyeMode ? { singleEyeMode } : {}),
           },
         }),
         {
-          timestampMs: providerFrame.timestampMs,
+          timestampMs: outputProviderFrame.timestampMs,
           sequence: nextSequence(),
         },
       );
-      if (config.imageMode === "binary_frame") {
-        sendBinaryStereoFrameEnvelope(stereoFrameEnvelope, providerFrame);
-      } else {
-        sendEnvelope(stereoFrameEnvelope);
+      const senderEnvelopeBuiltAtMs = Date.now();
+      annotateStereoFrameEnvelopeLatency(stereoFrameEnvelope, {
+        captureTsMs,
+        encodeStartTsMs: senderFrameReadyAtMs,
+        encodeEndTsMs: senderEnvelopeBuiltAtMs,
+        publishTsMs: senderEnvelopeBuiltAtMs,
+      });
+      const stereoFramePayload =
+        stereoFrameEnvelope.payload &&
+        typeof stereoFrameEnvelope.payload === "object" &&
+        !Array.isArray(stereoFrameEnvelope.payload)
+          ? stereoFrameEnvelope.payload
+          : undefined;
+      if (stereoFramePayload) {
+        const existingExtras =
+          stereoFramePayload.extras &&
+          typeof stereoFramePayload.extras === "object" &&
+          !Array.isArray(stereoFramePayload.extras)
+            ? stereoFramePayload.extras
+            : {};
+        stereoFramePayload.extras = {
+          ...existingExtras,
+          senderFrameReadyAtMs,
+          senderEnvelopeBuiltAtMs,
+          senderObservedSendFps,
+          previewFrameIdDeltaFromPreviousSend,
+          previewFrameGapFromPreviousSend,
+        };
       }
-      return providerFrame;
+      const latestGeneratedPreviewFrameIdBeforePublish =
+        resolveLatestGeneratedPreviewFrameId();
+      if (
+        typeof previewFrameId === "number" &&
+        typeof latestGeneratedPreviewFrameIdBeforePublish === "number" &&
+        previewFrameId < latestGeneratedPreviewFrameIdBeforePublish
+      ) {
+        logSupersededFrameDrop({
+          reason: "superseded_pre_publish",
+          frameId: tentativeFrameId,
+          previewFrameId,
+          latestGeneratedPreviewFrameId:
+            latestGeneratedPreviewFrameIdBeforePublish,
+          captureTsMs,
+          encodeStartTsMs: senderFrameReadyAtMs,
+          encodeEndTsMs: senderEnvelopeBuiltAtMs,
+          publishTsMs: senderEnvelopeBuiltAtMs,
+        });
+        return null;
+      }
+      let sendResult;
+      if (config.imageMode === "binary_frame") {
+        sendResult = sendBinaryStereoFrameEnvelope(
+          stereoFrameEnvelope,
+          outputProviderFrame,
+          {
+            frameId: tentativeFrameId,
+            previewFrameId,
+            captureTsMs,
+          },
+        );
+      } else {
+        const publishAttemptTsMs = Date.now();
+        maybeLogJetsonFrameTiming({
+          frameId: tentativeFrameId,
+          previewFrameId,
+          latestGeneratedPreviewFrameId: latestGeneratedPreviewFrameIdBeforePublish,
+          captureTsMs,
+          encodeStartTsMs: senderFrameReadyAtMs,
+          encodeEndTsMs: senderEnvelopeBuiltAtMs,
+          publishTsMs: publishAttemptTsMs,
+        });
+        sendEnvelope(stereoFrameEnvelope);
+        sendResult = { sent: true, dropped: false };
+      }
+      if (!sendResult?.sent) {
+        return null;
+      }
+      if (typeof previewFrameId === "number") {
+        lastPreviewFrameIdSent = previewFrameId;
+      }
+      frameId = tentativeFrameId;
+      maybeSendPerFrameSourceStatus(frameId, outputProviderFrame);
+      return outputProviderFrame;
     } catch (error) {
       clearScheduledFrame();
       if (clientShuttingDown) {
@@ -1116,11 +1766,15 @@ async function handleClientConnection(options) {
     }
 
     const providerFrame = await sendStereoFrame();
+    if (providerFrame === null) {
+      scheduleNextFrame(0);
+      return;
+    }
     if (!providerFrame || !isClientConnectionActive()) {
       return;
     }
 
-    scheduleNextFrame(resolveNextStereoFrameDelayMs(config, providerFrame));
+    scheduleNextFrame(resolveNextStereoFrameDelayMs(config, providerFrame, forcedMaxFps));
   };
 
   const logHealthSummary = () => {
@@ -1225,6 +1879,59 @@ async function handleClientConnection(options) {
     return frameProvider.handleControlCommand(command);
   };
 
+  const summarizeJetsonControlCommand = (command) => {
+    if (command?.type === "operator_control_command") {
+      return `changes=${JSON.stringify(command.payload ?? {})}`;
+    }
+    if (command?.type === "operator_snapshot_command") {
+      return "snapshot=true";
+    }
+    if (command?.type === "session_command") {
+      return `action=${command.payload?.action ?? "-"}`;
+    }
+    if (command?.type === "settings_patch") {
+      return `changes=${JSON.stringify(command.payload?.changes ?? {})}`;
+    }
+    return "-";
+  };
+
+  const noteLatencySensitiveControlChange = (command) => {
+    if (command?.type !== "operator_control_command") {
+      return;
+    }
+    const payload =
+      command.payload && typeof command.payload === "object" ? command.payload : {};
+    const controlChangeFields = Object.entries(payload)
+      .filter(([, value]) => value !== undefined)
+      .map(([key]) => key);
+    if (controlChangeFields.length > 0) {
+      console.log(
+        `[sender-preview-freshness] JETSON CONTROL CHANGE detected fields=${controlChangeFields.join(",")}`,
+      );
+    }
+    if (typeof payload.gain === "number" || typeof payload.brightness === "number") {
+      lastGainChangeAtMs = Date.now();
+      console.warn(
+        `[sender-preview-freshness] JETSON PIPELINE RESET control_change fields=${controlChangeFields.join(",")}`,
+      );
+      resetPreviewBacklog({
+        reason: "control_change",
+        captureTsMs: lastCaptureTsMsSeen,
+      });
+    }
+  };
+
+  const forwardFrameProviderControlCommand = async (command) => {
+    console.log(`JETSON WS CONTROL ROUTE ENTER command_type=${command.type}`);
+    const providerResult = await handleFrameProviderControlCommand(command);
+    console.log(
+      `JETSON WS CONTROL ROUTE EXIT command_type=${command.type} handled=${
+        providerResult.handled ? "yes" : "no"
+      } status="${truncateSocketDebugText(providerResult.statusText ?? "-")}"`,
+    );
+    return providerResult;
+  };
+
   const sendUnsupportedControlCommand = (commandLabel) => {
     const message = `Unsupported control command: ${commandLabel}.`;
     sendEnvelope(
@@ -1248,10 +1955,26 @@ async function handleClientConnection(options) {
     );
   };
 
-  const handleControlMessage = async (data) => {
+  const handleControlMessage = async (data, isBinary = false) => {
+    const normalizedMessageData = normalizeSocketMessageData(data);
+    const messageLength = Buffer.byteLength(normalizedMessageData, "utf8");
+    console.log(
+      `JETSON WS MESSAGE RECEIVED type=${isBinary ? "binary" : "text"} length=${messageLength}`,
+    );
+    console.log(
+      `JETSON WS TEXT BODY ${truncateSocketDebugText(
+        normalizedMessageData.slice(0, 200),
+      )}`,
+    );
+    console.log(
+      `JETSON CONTROL RAW RECEIVED type=${
+        typeof data === "string" ? "string" : isBinary ? "binary" : "buffer"
+      } length=${messageLength}`,
+    );
+
     let parsedMessage;
     try {
-      parsedMessage = JSON.parse(normalizeSocketMessageData(data));
+      parsedMessage = JSON.parse(normalizedMessageData);
     } catch (error) {
       sendEnvelope(
         buildErrorEnvelope(
@@ -1294,6 +2017,13 @@ async function handleClientConnection(options) {
       );
       return;
     }
+
+    console.log(
+      `JETSON CONTROL PARSED raw_type=${parsedMessage?.type ?? "-"} command_type=${command.type} ${summarizeJetsonControlCommand(
+        command,
+      )}`,
+    );
+    noteLatencySensitiveControlChange(command);
 
     switch (command.type) {
       case "settings_patch":
@@ -1351,6 +2081,100 @@ async function handleClientConnection(options) {
           );
         }
         break;
+      case "operator_control_command":
+        if (Object.keys(command.payload ?? {}).length === 0) {
+          console.log(
+            "JETSON WS CONTROL ROUTE EXIT command_type=operator_control_command handled=yes no_op=yes",
+          );
+          break;
+        }
+        try {
+          const providerResult = await forwardFrameProviderControlCommand(command);
+          if (providerResult.handled) {
+            if (providerResult.refreshCapabilities) {
+              sendCapabilitiesSnapshot();
+            }
+            sendSourceStatus(
+              {
+                statusText: providerResult.statusText,
+                lastError: undefined,
+              },
+              Date.now(),
+            );
+            break;
+          }
+        } catch (error) {
+          sendEnvelope(
+            buildErrorEnvelope(
+              {
+                code: "jetson_bridge_command_failed",
+                stage: "source",
+                recoverable: true,
+                message:
+                  error instanceof Error
+                    ? error.message
+                    : "Jetson bridge control command failed.",
+              },
+              {
+                sequence: nextSequence(),
+              },
+            ),
+          );
+          sendSourceStatus(
+            {
+              lastError:
+                error instanceof Error ? error.message : String(error),
+            },
+            Date.now(),
+          );
+          break;
+        }
+        sendUnsupportedControlCommand(command.type);
+        break;
+      case "operator_snapshot_command":
+        try {
+          const providerResult = await forwardFrameProviderControlCommand(command);
+          if (providerResult.handled) {
+            if (providerResult.refreshCapabilities) {
+              sendCapabilitiesSnapshot();
+            }
+            sendSourceStatus(
+              {
+                statusText: providerResult.statusText,
+                lastError: undefined,
+              },
+              Date.now(),
+            );
+            break;
+          }
+        } catch (error) {
+          sendEnvelope(
+            buildErrorEnvelope(
+              {
+                code: "jetson_bridge_command_failed",
+                stage: "source",
+                recoverable: true,
+                message:
+                  error instanceof Error
+                    ? error.message
+                    : "Jetson bridge control command failed.",
+              },
+              {
+                sequence: nextSequence(),
+              },
+            ),
+          );
+          sendSourceStatus(
+            {
+              lastError:
+                error instanceof Error ? error.message : String(error),
+            },
+            Date.now(),
+          );
+          break;
+        }
+        sendUnsupportedControlCommand(command.type);
+        break;
       case "brightness_command":
       case "overlay_command":
       case "viewer_command":
@@ -1406,8 +2230,8 @@ async function handleClientConnection(options) {
     }
   };
 
-  socket.on("message", (data) => {
-    void handleControlMessage(data);
+  socket.on("message", (data, isBinary) => {
+    void handleControlMessage(data, isBinary);
   });
 
   sendCapabilitiesSnapshot();
@@ -1448,6 +2272,7 @@ async function handleClientConnection(options) {
     }
     const providerStatus = frameProvider.getStatus();
     recordProviderReadyDebug(providerStatus);
+    logLivePathDebug(providerStatus);
     console.log(
       `[sender-prototype] provider ready for ${remoteLabel}: ${providerStatus.providerDisplayName}${
         reusedWarmPreviewSession ? " (warm session reused)" : ""
@@ -1465,6 +2290,9 @@ async function handleClientConnection(options) {
     sendSourceStatus({}, Date.now());
     if (shouldAutoSendFrames(frameProvider)) {
       const initialFrame = await sendStereoFrame();
+      if (initialFrame === null) {
+        scheduleNextFrame(0);
+      }
       if (initialFrame) {
         sendTransportStatus({
           statusText:
@@ -1472,7 +2300,9 @@ async function handleClientConnection(options) {
               ? `Jetson WebSocket connected for ${config.senderName}; preview bridge active and stereo_frame delivery is live.`
               : `Jetson WebSocket connected for ${config.senderName}; stereo_frame delivery is live.`,
         });
-        scheduleNextFrame(resolveNextStereoFrameDelayMs(config, initialFrame));
+        scheduleNextFrame(
+          resolveNextStereoFrameDelayMs(config, initialFrame, forcedMaxFps),
+        );
       }
     } else {
       sendTransportStatus({
@@ -1584,9 +2414,13 @@ function annotateStereoFrameEnvelopeSendAt(envelope) {
       : {};
   const senderSocketSendAtMs = Date.now();
   payload.senderSocketSendAtMs = senderSocketSendAtMs;
+  payload.publishTsMs = senderSocketSendAtMs;
+  payload.publish_ts_ms = senderSocketSendAtMs;
   payload.extras = {
     ...existingExtras,
     senderSocketSendAtMs,
+    publishTsMs: senderSocketSendAtMs,
+    publish_ts_ms: senderSocketSendAtMs,
   };
   return envelope;
 }
@@ -2440,8 +3274,52 @@ function createExplicitStereoFrameTimingFields(extras) {
     extras.previewCapturePtsMs,
   );
   const previewReceivedMs = resolveFiniteNumberMetadata(extras.previewReceivedMs);
+  const captureTsMs = resolveFiniteNumberMetadata(
+    extras.captureTsMs,
+    extras.capture_ts_ms,
+    capturePtsMs,
+  );
+  const encodeStartTsMs = resolveFiniteNumberMetadata(
+    extras.encodeStartTsMs,
+    extras.encode_start_ts_ms,
+    extras.senderFrameReadyAtMs,
+  );
+  const encodeEndTsMs = resolveFiniteNumberMetadata(
+    extras.encodeEndTsMs,
+    extras.encode_end_ts_ms,
+    extras.senderEnvelopeBuiltAtMs,
+  );
+  const publishTsMs = resolveFiniteNumberMetadata(
+    extras.publishTsMs,
+    extras.publish_ts_ms,
+    extras.senderSocketSendAtMs,
+  );
 
   return {
+    ...(captureTsMs === undefined
+      ? {}
+      : {
+          captureTsMs,
+          capture_ts_ms: captureTsMs,
+        }),
+    ...(encodeStartTsMs === undefined
+      ? {}
+      : {
+          encodeStartTsMs,
+          encode_start_ts_ms: encodeStartTsMs,
+        }),
+    ...(encodeEndTsMs === undefined
+      ? {}
+      : {
+          encodeEndTsMs,
+          encode_end_ts_ms: encodeEndTsMs,
+        }),
+    ...(publishTsMs === undefined
+      ? {}
+      : {
+          publishTsMs,
+          publish_ts_ms: publishTsMs,
+        }),
     ...(capturePtsMs === undefined ? {} : { capturePtsMs }),
     ...(previewReceivedMs === undefined ? {} : { previewReceivedMs }),
   };
@@ -2487,6 +3365,64 @@ function updateObservedFpsEstimate(options) {
 
 function roundToTwoDecimals(value) {
   return Math.round(value * 100) / 100;
+}
+
+function envVarEnabled(name) {
+  const rawValue = process.env[name];
+  if (typeof rawValue !== "string") {
+    return false;
+  }
+
+  const normalized = rawValue.trim().toLowerCase();
+  return !["", "0", "false", "no", "off"].includes(normalized);
+}
+
+function resolveSingleEyeMode() {
+  const rawValue = process.env[SINGLE_EYE_MODE_ENV_VAR];
+  if (typeof rawValue !== "string" || rawValue.trim().length === 0) {
+    return undefined;
+  }
+
+  const normalized = rawValue.trim().toLowerCase();
+  if (
+    normalized !== SINGLE_EYE_MODE_LEFT &&
+    normalized !== SINGLE_EYE_MODE_RIGHT
+  ) {
+    throw new Error(
+      `${SINGLE_EYE_MODE_ENV_VAR} must be "${SINGLE_EYE_MODE_LEFT}" or "${SINGLE_EYE_MODE_RIGHT}".`,
+    );
+  }
+
+  return normalized;
+}
+
+function resolveForcedMaxFps(options = {}) {
+  const { lowLatencyModeEnabled = false } = options;
+  const rawValue = process.env[FORCE_MAX_FPS_ENV_VAR];
+  if (typeof rawValue !== "string" || rawValue.trim().length === 0) {
+    return lowLatencyModeEnabled ? LOW_LATENCY_DEFAULT_FPS_CAP : undefined;
+  }
+
+  const parsedValue = Number(rawValue);
+  if (!Number.isFinite(parsedValue) || parsedValue <= 0) {
+    throw new Error(
+      `${FORCE_MAX_FPS_ENV_VAR} must be a positive number when provided.`,
+    );
+  }
+
+  return parsedValue;
+}
+
+function resolveForcedFrameDelayMs(baseDelayMs, forcedMaxFps) {
+  if (
+    typeof forcedMaxFps !== "number" ||
+    !Number.isFinite(forcedMaxFps) ||
+    forcedMaxFps <= 0
+  ) {
+    return baseDelayMs;
+  }
+
+  return Math.max(baseDelayMs, Math.round(1000 / forcedMaxFps));
 }
 
 function describeStereoFormatNote(config, providerStatus) {
@@ -2842,7 +3778,7 @@ function formatReplayInputConfig(replayFiles, replayDir) {
   return replayDir ?? "unconfigured";
 }
 
-function resolveNextStereoFrameDelayMs(config, providerFrame) {
+function resolveNextStereoFrameDelayMs(config, providerFrame, forcedMaxFps) {
   const replayDelayMs =
     config.provider === "camera" &&
     config.captureBackend === "replay" &&
@@ -2865,8 +3801,11 @@ function resolveNextStereoFrameDelayMs(config, providerFrame) {
     config.captureBackend === "jetson" &&
     config.jetsonPreviewEnabled
   ) {
-    return 0;
+    return resolveForcedFrameDelayMs(0, forcedMaxFps);
   }
 
-  return Math.max(1, Math.round(1000 / config.fps));
+  return resolveForcedFrameDelayMs(
+    Math.max(1, Math.round(1000 / config.fps)),
+    forcedMaxFps,
+  );
 }

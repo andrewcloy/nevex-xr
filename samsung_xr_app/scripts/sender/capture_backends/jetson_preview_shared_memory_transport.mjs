@@ -17,6 +17,17 @@ const PREVIEW_SHM_SLOT_HEADER_SIZE = 64;
 const DEFAULT_PREVIEW_SHM_SLOT_COUNT = 3;
 const DEFAULT_PREVIEW_SHM_SLOT_SIZE_BYTES = 8 * 1024 * 1024;
 
+export class PreviewSharedMemoryStaleFrameError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "PreviewSharedMemoryStaleFrameError";
+  }
+}
+
+export function isRecoverablePreviewSharedMemoryReadError(error) {
+  return error instanceof PreviewSharedMemoryStaleFrameError;
+}
+
 export class JetsonPreviewSharedMemoryTransport {
   constructor(options) {
     this.path = options.path;
@@ -163,7 +174,7 @@ export class JetsonPreviewSharedMemoryTransport {
       headerAfter.leftByteSize !== headerBefore.leftByteSize ||
       headerAfter.rightByteSize !== headerBefore.rightByteSize
     ) {
-      throw new Error(
+      throw new PreviewSharedMemoryStaleFrameError(
         "Preview shared-memory slot changed while the sender was reading it.",
       );
     }
@@ -266,12 +277,12 @@ function resolvePositiveInteger(value, label, options = {}) {
 
 function validateSlotHeader(header, expected) {
   if (header.state !== PREVIEW_SHM_SLOT_STATE_READY) {
-    throw new Error(
+    throw new PreviewSharedMemoryStaleFrameError(
       `Preview shared-memory slot is not ready for reading (state=${header.state}).`,
     );
   }
   if (header.generation !== expected.slotGeneration) {
-    throw new Error(
+    throw new PreviewSharedMemoryStaleFrameError(
       `Preview shared-memory slot generation mismatch. expected=${expected.slotGeneration} actual=${header.generation}`,
     );
   }
@@ -279,7 +290,7 @@ function validateSlotHeader(header, expected) {
     Number.isInteger(expected.frameId) &&
     header.frameId !== expected.frameId
   ) {
-    throw new Error(
+    throw new PreviewSharedMemoryStaleFrameError(
       `Preview shared-memory slot frame_id mismatch. expected=${expected.frameId} actual=${header.frameId}`,
     );
   }
@@ -287,7 +298,7 @@ function validateSlotHeader(header, expected) {
     header.leftByteSize !== expected.leftByteSize ||
     header.rightByteSize !== expected.rightByteSize
   ) {
-    throw new Error(
+    throw new PreviewSharedMemoryStaleFrameError(
       "Preview shared-memory slot byte sizes do not match the announced frame metadata.",
     );
   }

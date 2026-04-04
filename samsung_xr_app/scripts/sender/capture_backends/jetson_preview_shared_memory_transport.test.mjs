@@ -3,7 +3,11 @@ import { closeSync, openSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { JetsonPreviewSharedMemoryTransport } from "./jetson_preview_shared_memory_transport.mjs";
+import {
+  isRecoverablePreviewSharedMemoryReadError,
+  JetsonPreviewSharedMemoryTransport,
+  PreviewSharedMemoryStaleFrameError,
+} from "./jetson_preview_shared_memory_transport.mjs";
 
 describe("JetsonPreviewSharedMemoryTransport", () => {
   it("reuses scratch payload storage across sequential frame reads", async () => {
@@ -58,6 +62,79 @@ describe("JetsonPreviewSharedMemoryTransport", () => {
         expect(secondFrame.rightBytes.toString("utf8")).toBe("right-frame-two");
         expect(secondFrame.leftBytes.buffer).toBe(firstSharedArrayBuffer);
         expect(secondFrame.rightBytes.buffer).toBe(firstSharedArrayBuffer);
+      } finally {
+        transport.close({
+          unlink: false,
+        });
+      }
+    } finally {
+      await fs.rm(tempDirectory, {
+        recursive: true,
+        force: true,
+      });
+    }
+  });
+
+  it("treats overwritten announced slots as recoverable stale frame races", async () => {
+    const tempDirectory = await fs.mkdtemp(
+      path.join(os.tmpdir(), "jetson-preview-shm-transport-"),
+    );
+    const transportPath = path.join(tempDirectory, "preview.bin");
+    const slotSizeBytes = 4096;
+    const slotCount = 3;
+
+    try {
+      const fileDescriptor = openSync(transportPath, "w+");
+      closeSync(fileDescriptor);
+      await fs.truncate(transportPath, slotSizeBytes * slotCount);
+
+      const transport = new JetsonPreviewSharedMemoryTransport({
+        path: transportPath,
+        slotCount,
+        slotSizeBytes,
+        fileDescriptor: openSync(transportPath, "r+"),
+      });
+
+      try {
+        createSharedMemoryFramePayload({
+          frameId: 4,
+          timestampMs: 4000,
+          slotIndex: 0,
+          slotGeneration: 4,
+          leftBytes: Buffer.from("left-frame-four", "utf8"),
+          rightBytes: Buffer.from("right-frame-four", "utf8"),
+          slotSizeBytes,
+          transportPath,
+        });
+        const staleFramePayload = {
+          frame_id: 1,
+          transport_mode: "shared_memory",
+          shared_memory: {
+            slot_index: 0,
+            slot_generation: 1,
+            slot_size_bytes: slotSizeBytes,
+            slot_count: slotCount,
+            slot_header_size_bytes: 64,
+            left_offset_bytes: 64,
+            left_byte_size: Buffer.from("left-frame-one", "utf8").byteLength,
+            right_offset_bytes:
+              64 + Buffer.from("left-frame-one", "utf8").byteLength,
+            right_byte_size: Buffer.from("right-frame-one", "utf8").byteLength,
+          },
+        };
+
+        let capturedError;
+        try {
+          transport.readFramePair(staleFramePayload);
+        } catch (error) {
+          capturedError = error;
+        }
+
+        expect(capturedError).toBeInstanceOf(PreviewSharedMemoryStaleFrameError);
+        expect(isRecoverablePreviewSharedMemoryReadError(capturedError)).toBe(true);
+        expect(capturedError?.message).toContain(
+          "Preview shared-memory slot generation mismatch",
+        );
       } finally {
         transport.close({
           unlink: false,

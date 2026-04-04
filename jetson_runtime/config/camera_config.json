@@ -104,6 +104,44 @@
         "record_duration_seconds": 10,
         "preview_jpeg_quality": 65
       }
+    },
+    "headset_preview_576p60": {
+      "extends": "headset_preview_720p60",
+      "profile_type": "operational",
+      "description": "Trial 576p60 headset preview profile for testing whether lower live preview resolution improves sustained stereo cadence.",
+      "camera": {
+        "width": 1024,
+        "height": 576,
+        "fps": 60,
+        "output_width": 2048,
+        "output_height": 576,
+        "queue_max_size_buffers": 1
+      },
+      "output": {
+        "mode": "fakesink",
+        "test_duration_seconds": 15,
+        "record_duration_seconds": 10,
+        "preview_jpeg_quality": 65
+      }
+    },
+    "headset_preview_540p60": {
+      "extends": "headset_preview_720p60",
+      "profile_type": "operational",
+      "description": "Trial 540p60 headset preview profile for testing whether a smaller live preview resolution materially improves sustained stereo cadence.",
+      "camera": {
+        "width": 960,
+        "height": 540,
+        "fps": 60,
+        "output_width": 1920,
+        "output_height": 540,
+        "queue_max_size_buffers": 1
+      },
+      "output": {
+        "mode": "fakesink",
+        "test_duration_seconds": 15,
+        "record_duration_seconds": 10,
+        "preview_jpeg_quality": 65
+      }
     }
   }
 }

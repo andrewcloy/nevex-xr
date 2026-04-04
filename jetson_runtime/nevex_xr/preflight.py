@@ -808,10 +808,12 @@ def _is_plugin_required(
         return True
 
     if scope == "full_runtime":
+        if plugin_scope == "recording":
+            return target_output_mode == "file"
         if plugin_scope == "recording-mp4":
-            return recording_container == "mp4"
+            return target_output_mode == "file" and recording_container == "mp4"
         if plugin_scope == "recording-mkv":
-            return recording_container == "mkv"
+            return target_output_mode == "file" and recording_container == "mkv"
         return True
 
     non_recording_file_target_modes = SNAPSHOT_TARGET_MODES | PREVIEW_FILE_TARGET_MODES

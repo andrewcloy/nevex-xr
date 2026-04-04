@@ -26,6 +26,7 @@ const UNIFIED_PROJECT_ROOT = path.resolve(XR_APP_ROOT, "..");
 describe("JetsonRuntimeCaptureBackend", () => {
   beforeEach(() => {
     resetJetsonRuntimeStartupPreflightCacheForTests();
+    delete process.env.NEVEX_XR_REQUIRE_FRESH_FRAMES;
   });
 
   it("prefers the canonical top-level Jetson runtime sibling by default", () => {
@@ -403,6 +404,61 @@ describe("JetsonRuntimeCaptureBackend", () => {
     await backend.stop();
   });
 
+  it("forwards recovered operator control and snapshot commands to preview publisher stdin", async () => {
+    const controlledPreviewPublisher = createControlledPreviewPublisherSpawnStub();
+    const backend = new JetsonRuntimeCaptureBackend(
+      {
+        jetsonRuntimeAppPath: "/repo/jetson_runtime/app.py",
+        jetsonRuntimeConfigPath: "/repo/jetson_runtime/config/camera_config.json",
+        jetsonRuntimePythonBin: "python3",
+        jetsonPreviewEnabled: true,
+        fps: 60,
+      },
+      {
+        execFileImpl: createExecFileStub([]),
+        spawnImpl: controlledPreviewPublisher.spawnImpl,
+      },
+    );
+
+    await backend.start();
+
+    const controlResult = await backend.handleControlCommand({
+      type: "operator_control_command",
+      payload: {
+        mode: "EDGE_DETECT",
+        brightness: 1.25,
+        gain: 1.75,
+        edge_threshold: 0.35,
+      },
+    });
+    const snapshotResult = await backend.handleControlCommand({
+      type: "operator_snapshot_command",
+      payload: {},
+    });
+    const forwardedLines = controlledPreviewPublisher
+      .getPreviewStdinText()
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+
+    expect(controlResult.handled).toBe(true);
+    expect(snapshotResult.handled).toBe(true);
+    expect(forwardedLines).toEqual([
+      {
+        type: "control",
+        mode: "EDGE_DETECT",
+        brightness: 1.25,
+        gain: 1.75,
+        edge_threshold: 0.35,
+      },
+      {
+        type: "snapshot",
+      },
+    ]);
+
+    await backend.stop();
+  });
+
   it("maps capture-origin preview timing metadata when the preview publisher provides it", async () => {
     const senderReceivedAtMs = 1710201600100;
     const backend = new JetsonRuntimeCaptureBackend(
@@ -442,6 +498,84 @@ describe("JetsonRuntimeCaptureBackend", () => {
     );
     expect(capturedPair.extras.capturePtsMs).toBe(1710201599980);
     expect(capturedPair.extras.previewCapturePtsMs).toBe(1710201599980);
+
+    await backend.stop();
+  });
+
+  it("rejects over-aged preview payloads in fresh-frame mode", () => {
+    process.env.NEVEX_XR_REQUIRE_FRESH_FRAMES = "1";
+    const backend = new JetsonRuntimeCaptureBackend(
+      {
+        jetsonPreviewEnabled: true,
+      },
+      {
+        nowFn: () => 1710201601000,
+      },
+    );
+
+    backend.previewPublisher.latestFrameId = 7;
+    backend.previewPublisher.latestFramePayload = {
+      ...createPreviewPublisherFramePayload({
+        frame_id: 7,
+        timestamp_ms: 1710201600000,
+        preview_received_ms: 1710201600000,
+      }),
+      sender_received_at_ms: 1710201601000,
+    };
+
+    expect(
+      backend.maybeExpirePreviewFramePayload(
+        backend.previewPublisher.latestFramePayload,
+        backend.previewPublisher.latestFrameId,
+      ),
+    ).toBe(true);
+    expect(backend.previewPublisher.latestFramePayload).toBeUndefined();
+    expect(backend.previewFreshness.lastHardStopReason).toBe("source_age");
+  });
+
+  it("rejects repeated identical preview imagery in fresh-frame mode", async () => {
+    process.env.NEVEX_XR_REQUIRE_FRESH_FRAMES = "1";
+    const calls = [];
+    const backend = new JetsonRuntimeCaptureBackend(
+      {
+        jetsonRuntimeAppPath: "/repo/jetson_runtime/app.py",
+        jetsonRuntimeConfigPath: "/repo/jetson_runtime/config/camera_config.json",
+        jetsonRuntimePythonBin: "python3",
+        jetsonPreviewEnabled: true,
+        fps: 2,
+      },
+      {
+        execFileImpl: createExecFileStub(calls),
+        spawnImpl: createSpawnStub({
+          previewPublisherEvents: [
+            createPreviewPublisherStatusEvent("starting"),
+            createPreviewPublisherFramePayload({
+              frame_id: 1,
+              timestamp_ms: 1710201600000,
+              preview_received_ms: 1710201600000,
+            }),
+          ],
+        }),
+        nowFn: () => 1710201600100,
+      },
+    );
+
+    await backend.start();
+    await backend.captureStereoPair();
+
+    backend.previewFreshness.repeatCount = 5;
+    backend.handlePreviewPublisherEvent(
+      normalizeInlinePreviewFrameEvent(
+        createPreviewPublisherFramePayload({
+        frame_id: 2,
+          timestamp_ms: 1710201600100,
+          preview_received_ms: 1710201600100,
+        }),
+      ),
+    );
+
+    expect(backend.consumeLatestPreviewFramePair()).toBeUndefined();
+    expect(backend.previewFreshness.lastHardStopReason).toBe("repeat_window");
 
     await backend.stop();
   });
@@ -652,6 +786,7 @@ function createExecFileStub(calls, options = {}) {
 function createSpawnStub(options = {}) {
   return (_command, args) => {
     const child = new EventEmitter();
+    child.stdin = new PassThrough();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
     child.exitCode = null;
@@ -693,15 +828,22 @@ function createSpawnStub(options = {}) {
 function createControlledPreviewPublisherSpawnStub() {
   let previewChild;
   let previewSharedMemoryArgs;
+  let previewStdinText = "";
 
   return {
     spawnImpl: (_command, args) => {
       const child = new EventEmitter();
+      child.stdin = new PassThrough();
       child.stdout = new PassThrough();
       child.stderr = new PassThrough();
       child.exitCode = null;
       child.signalCode = null;
       const joined = args.join(" ");
+
+      child.stdin.setEncoding("utf8");
+      child.stdin.on("data", (chunk) => {
+        previewStdinText += chunk;
+      });
 
       if (joined.includes("stereo-preview-publisher")) {
         previewChild = child;
@@ -735,6 +877,9 @@ function createControlledPreviewPublisherSpawnStub() {
       previewChild.stdout.write(
         encodePreviewPublisherEvent(event, previewSharedMemoryArgs),
       );
+    },
+    getPreviewStdinText() {
+      return previewStdinText;
     },
   };
 }
