@@ -35,6 +35,8 @@ fun DisplayMenu(
     onReticleToggle: (Boolean) -> Unit,
     onGridToggle: (Boolean) -> Unit,
     onBoundingBoxesToggle: (Boolean) -> Unit,
+    onCycleMonocularDisplayMode: () -> Unit,
+    onForceMonocularTestingToggle: (Boolean) -> Unit,
     onCycleThermalMode: () -> Unit,
     onOpenThermalPresentation: () -> Unit,
     onThermalPreviewModeToggle: (Boolean) -> Unit,
@@ -44,6 +46,8 @@ fun DisplayMenu(
     modifier: Modifier = Modifier,
 ) {
     val thermalMode = menuUiState.displaySettings.thermalMode
+    val monocularDisplayMode = menuUiState.displaySettings.monocularDisplayMode
+    val forceMonocularForTesting = menuUiState.displaySettings.forceMonocularForTesting
     val thermalPreviewModeEnabled = menuUiState.displaySettings.thermalPreviewModeEnabled
     val thermalPreviewOpacityPreset = menuUiState.displaySettings.thermalPreviewOpacityPreset
     val thermalSubtitle = when (thermalMode) {
@@ -59,7 +63,7 @@ fun DisplayMenu(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
-            text = "Display controls stay lightweight and layer above the live image without touching the stereo presenter path.",
+            text = "Display controls stay lightweight and keep the monocular presenter path conservative.",
             style = MaterialTheme.typography.bodyMedium,
             color = NevexTextSecondary,
         )
@@ -105,6 +109,33 @@ fun DisplayMenu(
             iconResId = R.drawable.nevex_glyph_target_box,
             onToggle = onBoundingBoxesToggle,
             onSelected = { onSelectIndex(MenuSelectionIndex.Display.BoundingBoxes) },
+        )
+        MenuButton(
+            title = "Monocular View: ${monocularDisplayMode.label}",
+            subtitle = if (forceMonocularForTesting) {
+                "Testing override active. Helper eye derives from the true source eye using ${monocularDisplayMode.label}."
+            } else {
+                "Auto-applies only during monocular fallback. ${monocularDisplayMode.detailText}"
+            },
+            selected = menuUiState.selectedItemIndex == MenuSelectionIndex.Display.MonocularDisplayMode,
+            iconResId = R.drawable.nevex_glyph_stereo_align,
+            onClick = {
+                onSelectIndex(MenuSelectionIndex.Display.MonocularDisplayMode)
+                onCycleMonocularDisplayMode()
+            },
+        )
+        ToggleItem(
+            title = "Force Monocular For Testing",
+            subtitle = if (forceMonocularForTesting) {
+                "Override active. Uses the monocular presenter even if fallback telemetry is not active."
+            } else {
+                "Leave off for normal use. Enable only to audition mirror or synthetic monocular modes on demand."
+            },
+            checked = forceMonocularForTesting,
+            selected = menuUiState.selectedItemIndex == MenuSelectionIndex.Display.ForceMonocularTesting,
+            iconResId = R.drawable.nevex_glyph_playback,
+            onToggle = onForceMonocularTestingToggle,
+            onSelected = { onSelectIndex(MenuSelectionIndex.Display.ForceMonocularTesting) },
         )
         MenuButton(
             title = "Thermal Mode: ${thermalMode.label}",

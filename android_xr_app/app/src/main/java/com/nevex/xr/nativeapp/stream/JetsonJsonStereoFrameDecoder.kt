@@ -25,6 +25,7 @@ class JetsonJsonStereoFrameDecoder {
         require(frameId >= 0L) { "JSON stereo frame payload.frameId is required." }
         val leftBytes = decodeImageBytes(payload.getJSONObject("left"))
         val rightBytes = decodeImageBytes(payload.getJSONObject("right"))
+        val mirroredEyesDetected = leftBytes.contentEquals(rightBytes)
         val thermalHotspots = parseThermalHotspots(payload)
         val leftBitmap = leftEyeBuffers.decode(leftBytes, 0, leftBytes.size)
         val rightBitmap = rightEyeBuffers.decode(rightBytes, 0, rightBytes.size)
@@ -48,6 +49,7 @@ class JetsonJsonStereoFrameDecoder {
                 reuseHitCount = leftStats.reuseHitCount + rightStats.reuseHitCount,
                 reuseFallbackCount = leftStats.reuseFallbackCount + rightStats.reuseFallbackCount,
             ),
+            mirroredEyesDetected = mirroredEyesDetected,
             thermalHotspots = thermalHotspots,
         )
     }

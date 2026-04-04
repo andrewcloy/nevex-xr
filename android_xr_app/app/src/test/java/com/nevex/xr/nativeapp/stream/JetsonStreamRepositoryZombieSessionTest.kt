@@ -5,6 +5,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.json.JSONObject
 
 class JetsonStreamRepositoryZombieSessionTest {
     @Test
@@ -63,6 +64,45 @@ class JetsonStreamRepositoryZombieSessionTest {
     }
 
     @Test
+    fun `ignores monocular fallback even if preview wording looks degraded`() {
+        val signal = detectZombieSessionSignal(
+            messageType = "source_status",
+            sourceStatusText = "Visible preview denied by CAM0, but monocular fallback active and mirrored to stereo outputs.",
+            previewStereoHealthy = false,
+            monocularFallbackActive = true,
+            captureHealthState = "healthy",
+        )
+
+        assertNull(signal)
+    }
+
+    @Test
+    fun `recognizes preview monocular telemetry keys and avoids zombie classification`() {
+        val signal = detectZombieSessionSignal(
+            messageType = "source_status",
+            payload = JSONObject().apply {
+                put("sourceState", "running")
+                put("statusText", "Preview stereo degraded but live frames remain available.")
+                put(
+                    "cameraTelemetry",
+                    JSONObject().apply {
+                        put("captureHealthState", "healthy")
+                        put("previewStereoHealthy", false)
+                        put("previewSingleCameraFallbackActive", true)
+                        put("previewSourceEye", "left")
+                        put("previewMissingEye", "right")
+                        put("previewDuplicateSourceEye", "left")
+                        put("previewMonocularModeHint", "single_camera_fallback")
+                        put("previewMonocularDisplayModeHint", "mirror")
+                    },
+                )
+            },
+        )
+
+        assertNull(signal)
+    }
+
+    @Test
     fun `detects terminal failure before first frame`() {
         val signal = detectZombieSessionSignal(
             messageType = "source_status",
@@ -97,5 +137,18 @@ class JetsonStreamRepositoryZombieSessionTest {
         )
 
         assertNull(signal)
+    }
+
+    @Test
+    fun `degraded monocular live sessions are not marked fully healthy`() {
+        val snapshot = JetsonStreamSnapshot(
+            connected = true,
+            hasLiveFrame = true,
+            lastError = null,
+            previewStereoHealthy = false,
+            monocularFallbackActive = true,
+        )
+
+        assertTrue(!snapshot.isHealthy)
     }
 }

@@ -78,6 +78,7 @@ data class DecodedJetsonStereoFrame(
     val messageSizeBytes: Int,
     val receivedAtElapsedNanos: Long,
     val bitmapReuseStats: BitmapReuseStats = BitmapReuseStats(),
+    val mirroredEyesDetected: Boolean = false,
     val thermalHotspots: List<ThermalHotspotAnnotation> = emptyList(),
     val layoutHint: StereoFrameLayoutHint = StereoFrameLayoutHint.DualEyeBitmaps,
 )
@@ -157,7 +158,15 @@ data class JetsonStreamSnapshot(
     val lastMessageSizeBytes: Int? = null,
     val hasLiveFrame: Boolean = false,
     val lastError: String? = null,
+    val previewStereoHealthy: Boolean? = null,
+    val previewSourceEye: String? = null,
+    val monocularFallbackActive: Boolean = false,
+    val monocularFallbackReason: String? = null,
 ) {
     val isHealthy: Boolean
-        get() = connected && hasLiveFrame && lastError == null
+        get() = connected &&
+            hasLiveFrame &&
+            lastError == null &&
+            previewStereoHealthy != false &&
+            !monocularFallbackActive
 }

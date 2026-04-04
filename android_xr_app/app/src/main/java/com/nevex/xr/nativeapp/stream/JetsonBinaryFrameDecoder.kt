@@ -66,6 +66,13 @@ class JetsonBinaryFrameDecoder {
         maybeLogStereoFramePayloadShape(payload)
         val frameId = payload.optLong("frameId", -1L)
         require(frameId >= 0L) { "Binary stereo frame payload.frameId is required." }
+        val mirroredEyesDetected = leftLength == rightLength &&
+            byteRangesEqual(
+                bytes = messageBytes,
+                firstStart = leftStart,
+                secondStart = rightStart,
+                length = leftLength,
+            )
 
         val extras = payload.optJSONObject("extras")
         val timestampMs = payload.optLongOrNull("timestampMs")
@@ -95,6 +102,7 @@ class JetsonBinaryFrameDecoder {
                 reuseHitCount = leftStats.reuseHitCount + rightStats.reuseHitCount,
                 reuseFallbackCount = leftStats.reuseFallbackCount + rightStats.reuseFallbackCount,
             ),
+            mirroredEyesDetected = mirroredEyesDetected,
             thermalHotspots = thermalHotspots,
         )
     }
@@ -149,5 +157,19 @@ class JetsonBinaryFrameDecoder {
                 ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
                 (bytes[offset + 3].toInt() and 0xFF)
             )
+    }
+
+    private fun byteRangesEqual(
+        bytes: ByteArray,
+        firstStart: Int,
+        secondStart: Int,
+        length: Int,
+    ): Boolean {
+        for (offset in 0 until length) {
+            if (bytes[firstStart + offset] != bytes[secondStart + offset]) {
+                return false
+            }
+        }
+        return true
     }
 }

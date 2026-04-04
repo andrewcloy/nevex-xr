@@ -74,6 +74,7 @@ class JetsonStreamRepository(
         const val MAX_BUFFERED_BINARY_FRAMES = 1
         const val FIRST_FRAME_ACTIVATION_TIMEOUT_MS = 3_500L
         const val HEALTHY_STARTUP_FIRST_FRAME_GRACE_MS = 500L
+        const val SOCKET_RECONNECT_DELAY_MS = 1_000L
         const val ZOMBIE_SESSION_RECONNECT_DELAY_MS = 2_000L
         const val MAX_SOCKET_TRACE_SESSIONS = 8
         const val PRESENT_STALL_THRESHOLD_NANOS = 30_000_000L
@@ -210,37 +211,13 @@ class JetsonStreamRepository(
     private var lastControlSendGeneration = -1L
 
     fun connect(endpoint: JetsonEndpoint) {
-        cancelFirstFrameActivationWatchdog()
         cancelPendingZombieSessionReconnect()
-        cancelPendingControlDebounce()
-        noteAppInitiatedSocketCancel(
-            generation = connectionGeneration,
-            reason = "connect_replaces_existing_socket",
-        )
-        connectionGeneration += 1L
-        val generation = connectionGeneration
-        closeActiveSocket()
-        resetFrameState(reason = "connect")
-        Log.i(TAG, "Connecting to ${endpoint.toWebSocketUrl()}")
-        startWebSocketTraceSession(
+        val generation = connectionGeneration + 1L
+        openSocket(
             endpoint = endpoint,
             generation = generation,
-        )
-
-        _snapshot.value = JetsonStreamSnapshot(
-            endpoint = endpoint,
-            lifecycle = JetsonLifecycle.Connecting,
-            lifecycleText = "Connecting to Jetson",
-            statusText = endpoint.toWebSocketUrl(),
-            connected = false,
-            sourceHealthText = "Connecting",
-        )
-
-        activeSocket = okHttpClient.newWebSocket(
-            Request.Builder()
-                .url(endpoint.toWebSocketUrl())
-                .build(),
-            createListener(endpoint, generation),
+            reason = "connect",
+            resetStreamState = true,
         )
     }
 
@@ -943,6 +920,115 @@ class JetsonStreamRepository(
         resetFrameState(reason = "invalidate_disconnected_session")
     }
 
+    private fun openSocket(
+        endpoint: JetsonEndpoint,
+        generation: Long,
+        reason: String,
+        resetStreamState: Boolean,
+    ) {
+        cancelFirstFrameActivationWatchdog()
+        cancelPendingControlDebounce()
+        noteAppInitiatedSocketCancel(
+            generation = connectionGeneration,
+            reason = reason,
+        )
+        connectionGeneration = generation
+        closeActiveSocket()
+        if (resetStreamState) {
+            resetFrameState(reason = reason)
+        } else {
+            activeSocket = null
+            binaryDrainRunning.set(false)
+        }
+        Log.i(TAG, "Connecting to ${endpoint.toWebSocketUrl()} reason=$reason")
+        startWebSocketTraceSession(
+            endpoint = endpoint,
+            generation = generation,
+        )
+        _snapshot.value = if (resetStreamState) {
+            JetsonStreamSnapshot(
+                endpoint = endpoint,
+                lifecycle = JetsonLifecycle.Connecting,
+                lifecycleText = "Connecting to Jetson",
+                statusText = endpoint.toWebSocketUrl(),
+                connected = false,
+                sourceHealthText = "Connecting",
+            )
+        } else {
+            _snapshot.value.copy(
+                endpoint = endpoint,
+                connected = false,
+                lifecycle = JetsonLifecycle.Connecting,
+                lifecycleText = "Reconnecting",
+                statusText = "Reconnecting...",
+                sourceHealthText = "Reconnecting",
+                lastError = null,
+            )
+        }
+        activeSocket = okHttpClient.newWebSocket(
+            Request.Builder()
+                .url(endpoint.toWebSocketUrl())
+                .build(),
+            createListener(endpoint, generation),
+        )
+    }
+
+    private fun scheduleSocketReconnect(
+        endpoint: JetsonEndpoint,
+        generation: Long,
+        reason: String,
+        delayMs: Long = SOCKET_RECONNECT_DELAY_MS,
+    ) {
+        cancelPendingZombieSessionReconnect()
+        val reconnectGeneration = generation
+        pendingZombieSessionReconnectJob = scope.launch {
+            delay(delayMs)
+            if (reconnectGeneration != connectionGeneration) {
+                return@launch
+            }
+            pendingZombieSessionReconnectJob = null
+            Log.i(
+                TAG,
+                "Reconnecting live stream in place: reason=$reason delayMs=$delayMs endpoint=${endpoint.toWebSocketUrl()}",
+            )
+            openSocket(
+                endpoint = endpoint,
+                generation = reconnectGeneration,
+                reason = "socket_reconnect:$reason",
+                resetStreamState = false,
+            )
+        }
+    }
+
+    private fun markStreamReconnecting(
+        endpoint: JetsonEndpoint,
+        generation: Long,
+        lifecycleText: String,
+        statusText: String,
+        sourceHealthText: String,
+        lastError: String?,
+    ) {
+        cancelFirstFrameActivationWatchdog()
+        activeSocket = null
+        binaryDrainRunning.set(false)
+        _snapshot.update { current ->
+            current.copy(
+                endpoint = endpoint,
+                connected = false,
+                lifecycle = JetsonLifecycle.Connecting,
+                lifecycleText = lifecycleText,
+                statusText = statusText,
+                sourceHealthText = sourceHealthText,
+                lastError = lastError,
+            )
+        }
+        scheduleSocketReconnect(
+            endpoint = endpoint,
+            generation = generation,
+            reason = lifecycleText,
+        )
+    }
+
     private fun markStreamUnavailable(
         lifecycle: JetsonLifecycle,
         lifecycleText: String,
@@ -1083,13 +1169,13 @@ class JetsonStreamRepository(
                     "WebSocket closing: code=$code reason=$reason " +
                         "generation=$generation socketId=${System.identityHashCode(webSocket)}",
                 )
-                markStreamUnavailable(
-                    lifecycle = JetsonLifecycle.Disconnected,
-                    lifecycleText = "Connection closing",
-                    statusText = reason.ifBlank { "The Jetson endpoint is closing the socket." },
-                    sourceHealthText = "Connection closing",
+                markStreamReconnecting(
+                    endpoint = endpoint,
+                    generation = generation,
+                    lifecycleText = "Reconnecting",
+                    statusText = reason.ifBlank { "Reconnecting..." },
+                    sourceHealthText = "Reconnecting",
                     lastError = null,
-                    invalidateSession = true,
                 )
             }
 
@@ -1110,13 +1196,13 @@ class JetsonStreamRepository(
                     "WebSocket closed: code=$code reason=$reason " +
                         "generation=$generation socketId=${System.identityHashCode(webSocket)}",
                 )
-                markStreamUnavailable(
-                    lifecycle = JetsonLifecycle.Disconnected,
-                    lifecycleText = "Disconnected",
-                    statusText = reason.ifBlank { "The Jetson endpoint closed the connection." },
-                    sourceHealthText = "Disconnected",
+                markStreamReconnecting(
+                    endpoint = endpoint,
+                    generation = generation,
+                    lifecycleText = "Reconnecting",
+                    statusText = reason.ifBlank { "Reconnecting..." },
+                    sourceHealthText = "Reconnecting",
                     lastError = null,
-                    invalidateSession = true,
                 )
             }
 
@@ -1137,13 +1223,13 @@ class JetsonStreamRepository(
                     "WebSocket failure generation=$generation socketId=${System.identityHashCode(webSocket)}",
                     t,
                 )
-                markStreamUnavailable(
-                    lifecycle = JetsonLifecycle.Error,
-                    lifecycleText = "Connection failed",
-                    statusText = "Unable to reach the Jetson stream.",
+                markStreamReconnecting(
+                    endpoint = endpoint,
+                    generation = generation,
+                    lifecycleText = "Reconnecting",
+                    statusText = "Reconnecting...",
                     sourceHealthText = "Connection lost",
                     lastError = t.message ?: "Unknown WebSocket failure.",
-                    invalidateSession = true,
                 )
             }
         }
@@ -1258,24 +1344,84 @@ class JetsonStreamRepository(
 
                 "source_status" -> {
                     val cameraTelemetry = payload.optJSONObject("cameraTelemetry")
+                    val degradedPreview = detectDegradedPreviewTelemetry(
+                        cameraTelemetry = cameraTelemetry,
+                        statusText = payload.optStringOrNull("statusText"),
+                        lastError = payload.optStringOrNull("lastError"),
+                    )
                     val sourceHealth = cameraTelemetry
                         ?.optString("captureHealthState")
                         ?.takeIf(String::isNotBlank)
                         ?: payload.optString("sourceState").takeIf(String::isNotBlank)
                         ?: "running"
+                    val previousSnapshot = _snapshot.value
                     _snapshot.update {
+                        val nextPreviewStereoHealthy =
+                            degradedPreview.previewStereoHealthy ?: it.previewStereoHealthy
+                        val nextMonocularFallbackActive =
+                            it.monocularFallbackActive || degradedPreview.monocularFallbackActive
+                        val nextMonocularFallbackReason =
+                            degradedPreview.monocularFallbackReason ?: it.monocularFallbackReason
                         val currentSourceHealthText = if (it.connected || it.hasLiveFrame) {
-                            humanizeToken(sourceHealth)
+                            when {
+                                nextMonocularFallbackActive -> "Monocular fallback"
+                                nextPreviewStereoHealthy == false -> "Stereo degraded"
+                                else -> humanizeToken(sourceHealth)
+                            }
                         } else {
                             it.sourceHealthText
                         }
+                        val advertisedStatusText = payload.optString("statusText")
+                            .takeIf(String::isNotBlank)
                         it.copy(
                             sourceHealthText = currentSourceHealthText,
-                            statusText = payload.optString("statusText")
-                                .takeIf(String::isNotBlank)
-                                ?: it.statusText,
+                            statusText = when {
+                                nextMonocularFallbackActive -> advertisedStatusText
+                                    ?.takeIf { it.indicatesMonocularFallback() }
+                                    ?: buildMonocularFallbackStatusText(nextMonocularFallbackReason)
+                                nextPreviewStereoHealthy == false && it.hasLiveFrame -> advertisedStatusText
+                                    ?.takeIf { it.indicatesStereoDegraded() }
+                                    ?: "Degraded stereo live view flowing."
+                                else -> advertisedStatusText ?: it.statusText
+                            },
                             lastMessageType = "source_status",
                             lastMessageSizeBytes = messageSizeBytes,
+                            previewStereoHealthy = nextPreviewStereoHealthy,
+                            previewSourceEye = degradedPreview.previewSourceEye ?: it.previewSourceEye,
+                            monocularFallbackActive = nextMonocularFallbackActive,
+                            monocularFallbackReason = nextMonocularFallbackReason,
+                        )
+                    }
+                    if (!previousSnapshot.monocularFallbackActive && degradedPreview.monocularFallbackActive) {
+                        Log.i(
+                            TAG,
+                            "Monocular fallback telemetry detected: " +
+                                "reason=${degradedPreview.monocularFallbackReason.toTraceValue()} " +
+                                "sourceEye=${degradedPreview.previewSourceEye.toTraceValue()} " +
+                                "missingEye=${degradedPreview.previewMissingEye.toTraceValue()} " +
+                                "duplicateSourceEye=${degradedPreview.previewDuplicateSourceEye.toTraceValue()} " +
+                                "modeHint=${degradedPreview.previewMonocularModeHint.toTraceValue()} " +
+                                "displayModeHint=${degradedPreview.previewMonocularDisplayModeHint.toTraceValue()} " +
+                                "previewStereoHealthy=${degradedPreview.previewStereoHealthy}",
+                        )
+                        if (
+                            degradedPreview.previewSourceEye != null &&
+                            !degradedPreview.previewSourceEye.equals("right", ignoreCase = true)
+                        ) {
+                            Log.w(
+                                TAG,
+                                "Monocular fallback source eye is ${degradedPreview.previewSourceEye}; " +
+                                    "current product configuration expects right-eye source.",
+                            )
+                        }
+                    } else if (
+                        previousSnapshot.previewStereoHealthy != false &&
+                        degradedPreview.previewStereoHealthy == false &&
+                        !degradedPreview.monocularFallbackActive
+                    ) {
+                        Log.i(
+                            TAG,
+                            "Preview stereo telemetry reported degraded stereo; live frames remain eligible.",
                         )
                     }
                     maybeRecoverZombieSession(
@@ -1363,15 +1509,13 @@ class JetsonStreamRepository(
             androidWallClockMs = androidReceiveWallClockMs,
         )
         if (staleFrameAgeMs != null && staleFrameAgeMs > MAX_ACCEPTABLE_FRAME_STALENESS_MS) {
-            queuedFrameDropCount.incrementAndGet()
             if (shouldLogFrameTrace(frameMetadata.frameId)) {
                 Log.w(
                     TAG,
-                    "XR FRAME DROP stale_before_decode frameId=${frameMetadata.frameId} " +
-                        "stalenessMs=$staleFrameAgeMs",
+                    "XR FRAME STALE advisory_pre_decode frameId=${frameMetadata.frameId} " +
+                        "stalenessMs=$staleFrameAgeMs action=keep",
                 )
             }
-            return
         }
         binaryFrameReceiveCount.incrementAndGet()
         lastBinaryEnqueueFps = binaryEnqueueRateMeter.mark(nowMs = receivedAtElapsedNanos / 1_000_000L)
@@ -1496,15 +1640,13 @@ class JetsonStreamRepository(
                         decodedFrameStalenessMs != null &&
                         decodedFrameStalenessMs > MAX_ACCEPTABLE_FRAME_STALENESS_MS
                     ) {
-                        queuedFrameDropCount.incrementAndGet()
                         if (shouldLogFrameTrace(decodedFrame.frameId)) {
                             Log.w(
                                 TAG,
-                                "XR FRAME DROP stale_before_decode frameId=${decodedFrame.frameId} " +
-                                    "stalenessMs=$decodedFrameStalenessMs",
+                                "XR FRAME STALE advisory_post_decode frameId=${decodedFrame.frameId} " +
+                                    "stalenessMs=$decodedFrameStalenessMs action=keep",
                             )
                         }
-                        continue
                     }
                     noteFirstBinaryDecodeSuccess(
                         generation = generation,
@@ -1553,26 +1695,46 @@ class JetsonStreamRepository(
             }
             return
         }
-        val latestPublishedFrameId = lastPublishedFrameId.get()
-        if (latestPublishedFrameId >= 0L && frame.frameId <= latestPublishedFrameId) {
-            if (shouldLogFrameTrace(frame.frameId)) {
-                Log.i(
-                    TAG,
-                    "XR FRAME DROP stale_before_decode frameId=${frame.frameId} " +
-                        "latestPublishedFrameId=$latestPublishedFrameId",
-                )
-            }
-            return
-        }
-
         val previousSnapshot = _snapshot.value
         val previousFrameState = _frameState.value
+        val latestPublishedFrameId = lastPublishedFrameId.get()
+        val latestPublishedReceivedAtElapsedNanos = previousFrameState.receivedAtElapsedNanos
+        if (
+            latestPublishedReceivedAtElapsedNanos != null &&
+            frame.receivedAtElapsedNanos <= latestPublishedReceivedAtElapsedNanos
+        ) {
+            Log.i(
+                TAG,
+                "XR FRAME DROP stale_publish_order frameId=${frame.frameId} " +
+                    "receivedAtElapsedNanos=${frame.receivedAtElapsedNanos} " +
+                    "latestPublishedReceivedAtElapsedNanos=$latestPublishedReceivedAtElapsedNanos " +
+                    "latestPublishedFrameId=$latestPublishedFrameId",
+            )
+            return
+        }
+        val nonMonotonicFrameId = latestPublishedFrameId >= 0L && frame.frameId <= latestPublishedFrameId
         val firstLiveFrame = !previousSnapshot.hasLiveFrame
         val currentFrameStateGeneration = frameStateGeneration.get()
         val receiveFps = receiveRateMeter.mark()
         updateDroppedFrameCount(frame.frameId)
         val independentEyeBitmaps = frame.leftBitmap !== frame.rightBitmap
-        val shouldLogFrameTrace = firstLiveFrame || frame.frameId % PERFORMANCE_LOG_INTERVAL_FRAMES == 0L
+        val mirroredEyesDetected = frame.mirroredEyesDetected
+        val inferredMonocularFallbackActive =
+            previousSnapshot.monocularFallbackActive || mirroredEyesDetected
+        val inferredMonocularFallbackReason = previousSnapshot.monocularFallbackReason
+            ?: if (mirroredEyesDetected) {
+                "Jetson mirrored one live camera into both eye payloads."
+            } else {
+                null
+            }
+        val inferredPreviewStereoHealthy = when {
+            mirroredEyesDetected -> false
+            else -> previousSnapshot.previewStereoHealthy
+        }
+        val publishCount = binaryFramePublishCount.incrementAndGet()
+        val shouldLogFrameTrace = firstLiveFrame ||
+            publishCount % PERFORMANCE_LOG_INTERVAL_FRAMES == 0L ||
+            nonMonotonicFrameId
 
         val publishWorkStartedNanos = SystemClock.elapsedRealtimeNanos()
         val decodeTimeMs = nanosToMilliseconds(decodeFinishedNanos - decodeStartedNanos)
@@ -1616,6 +1778,24 @@ class JetsonStreamRepository(
             thermalHotspots = frame.thermalHotspots,
             layoutHint = frame.layoutHint,
         )
+        if (nonMonotonicFrameId && shouldLogFrameTrace) {
+            Log.w(
+                TAG,
+                "XR FRAME PUBLISH non_monotonic_frame_id action=keep frameId=${frame.frameId} " +
+                    "latestPublishedFrameId=$latestPublishedFrameId " +
+                    "receivedAtElapsedNanos=${frame.receivedAtElapsedNanos} " +
+                    "latestPublishedReceivedAtElapsedNanos=${latestPublishedReceivedAtElapsedNanos ?: -1L} " +
+                    "publishCount=$publishCount",
+            )
+        }
+        if (shouldLogFrameTrace) {
+            Log.i(
+                TAG,
+                "XR FRAME PUBLISH frameId=${frame.frameId} generation=$generation " +
+                    "streamGeneration=$currentFrameStateGeneration hasLiveFrame=${nextFrameState.hasLiveFrame} " +
+                    "publishCount=$publishCount",
+            )
+        }
 
         val frameStatePublishStartedNanos = frameStatePublishedAtElapsedNanos
         _frameState.value = nextFrameState
@@ -1647,16 +1827,28 @@ class JetsonStreamRepository(
                     connected = true,
                     lifecycle = JetsonLifecycle.ReceivingStereoFrame,
                     lifecycleText = "Receiving stereo_frame",
-                    statusText = "Live stereo imagery flowing.",
-                    sourceHealthText = if (current.sourceHealthText.shouldYieldHealthyOnFirstLiveFrame()) {
-                        "Healthy"
-                    } else {
-                        current.sourceHealthText
+                    statusText = when {
+                        inferredMonocularFallbackActive -> current.statusText
+                            .takeIf { it.indicatesMonocularFallback() }
+                            ?: buildMonocularFallbackStatusText(inferredMonocularFallbackReason)
+                        inferredPreviewStereoHealthy == false -> current.statusText
+                            .takeIf { it.indicatesStereoDegraded() }
+                            ?: "Degraded stereo live view flowing."
+                        else -> "Live stereo imagery flowing."
+                    },
+                    sourceHealthText = when {
+                        inferredMonocularFallbackActive -> "Monocular fallback"
+                        inferredPreviewStereoHealthy == false -> "Stereo degraded"
+                        current.sourceHealthText.shouldYieldHealthyOnFirstLiveFrame() -> "Healthy"
+                        else -> current.sourceHealthText
                     },
                     lastMessageType = "stereo_frame",
                     lastMessageSizeBytes = frame.messageSizeBytes,
                     hasLiveFrame = true,
                     lastError = null,
+                    previewStereoHealthy = inferredPreviewStereoHealthy,
+                    monocularFallbackActive = inferredMonocularFallbackActive,
+                    monocularFallbackReason = inferredMonocularFallbackReason,
                 )
             }
             recordDurationSample(
@@ -1665,6 +1857,18 @@ class JetsonStreamRepository(
                 maxValue = maxSnapshotUpdateNanos,
                 durationNanos = SystemClock.elapsedRealtimeNanos() - snapshotUpdateStartedNanos,
             )
+        } else if (mirroredEyesDetected && !previousSnapshot.monocularFallbackActive) {
+            _snapshot.update { current ->
+                current.copy(
+                    statusText = current.statusText
+                        .takeIf { it.indicatesMonocularFallback() }
+                        ?: buildMonocularFallbackStatusText(inferredMonocularFallbackReason),
+                    sourceHealthText = "Monocular fallback",
+                    previewStereoHealthy = false,
+                    monocularFallbackActive = true,
+                    monocularFallbackReason = inferredMonocularFallbackReason,
+                )
+            }
         }
 
         recordDurationSample(
@@ -1673,13 +1877,13 @@ class JetsonStreamRepository(
             maxValue = maxPublishWorkNanos,
             durationNanos = SystemClock.elapsedRealtimeNanos() - publishWorkStartedNanos,
         )
-        binaryFramePublishCount.incrementAndGet()
         if (shouldLogFrameTrace) {
             Log.i(
                 TAG,
                 "XR FRAME RECEIVED frameId=${frame.frameId} generation=$generation " +
                     "queueWaitMs=${formatMetric(preDecodeQueueWaitNanos?.let(::nanosToMilliseconds))} " +
-                    "receivedAtElapsedNanos=${frame.receivedAtElapsedNanos}",
+                    "receivedAtElapsedNanos=${frame.receivedAtElapsedNanos} " +
+                    "publishCount=$publishCount",
             )
             Log.i(
                 TAG,
@@ -1687,12 +1891,21 @@ class JetsonStreamRepository(
                     "generation=$generation " +
                     "streamGeneration=$currentFrameStateGeneration " +
                     "leftBitmapId=${System.identityHashCode(frame.leftBitmap)} " +
-                    "rightBitmapId=${System.identityHashCode(frame.rightBitmap)}",
+                    "rightBitmapId=${System.identityHashCode(frame.rightBitmap)} " +
+                    "mirroredEyes=$mirroredEyesDetected " +
+                    "publishCount=$publishCount",
             )
             Log.i(
                 TAG,
                 "XR FRAME PRESENT newest frameId=${frame.frameId} " +
-                    "generation=$generation streamGeneration=$currentFrameStateGeneration",
+                    "generation=$generation streamGeneration=$currentFrameStateGeneration " +
+                    "publishCount=$publishCount",
+            )
+        }
+        if (mirroredEyesDetected && !previousSnapshot.monocularFallbackActive) {
+            Log.i(
+                TAG,
+                "Monocular fallback inferred from mirrored eye payloads: frameId=${frame.frameId}",
             )
         }
         if (firstLiveFrame) {
@@ -1702,7 +1915,8 @@ class JetsonStreamRepository(
                     "streamGeneration=$currentFrameStateGeneration, " +
                     "leftBitmapId=${System.identityHashCode(frame.leftBitmap)}, " +
                     "rightBitmapId=${System.identityHashCode(frame.rightBitmap)}, " +
-                    "independentEyes=$independentEyeBitmaps",
+                    "independentEyes=$independentEyeBitmaps, " +
+                    "mirroredEyes=$mirroredEyesDetected",
             )
         } else if (!independentEyeBitmaps) {
             Log.w(TAG, "Stereo frame ${frame.frameId} reused the same Bitmap instance for both eyes.")
@@ -1784,48 +1998,64 @@ class JetsonStreamRepository(
     ) {
         cancelFirstFrameActivationWatchdog()
         firstFrameActivationWatchdogJob = scope.launch {
+            logStartupWatchdogState(
+                generation = generation,
+                event = "first_frame_watchdog_armed",
+                details = "timeoutMs=$FIRST_FRAME_ACTIVATION_TIMEOUT_MS",
+            )
             delay(FIRST_FRAME_ACTIVATION_TIMEOUT_MS)
-            if (isStale(generation) || _snapshot.value.hasLiveFrame) {
-                return@launch
-            }
-            if (shouldGrantHealthyStartupFirstFrameGrace(generation)) {
-                logHealthyStartupFirstFrameGrace(generation)
-                delay(HEALTHY_STARTUP_FIRST_FRAME_GRACE_MS)
-                if (isStale(generation) || _snapshot.value.hasLiveFrame) {
-                    return@launch
-                }
-                recoverZombieSession(
-                    endpoint = endpoint,
+            if (isStale(generation) || hasFirstBinaryProgress(generation) || _snapshot.value.hasLiveFrame) {
+                logStartupWatchdogState(
                     generation = generation,
-                    signal = ZombieSessionSignal(
-                        reason = "No live stereo frame arrived within 4.0 seconds of WebSocket open after healthy startup grace.",
-                        sourceHealthText = "No live frames",
-                    ),
+                    event = "first_frame_watchdog_disarmed",
+                    details = "reason=${resolveStartupProgressReason(generation, _snapshot.value.hasLiveFrame)}",
                 )
                 return@launch
             }
-            recoverZombieSession(
-                endpoint = endpoint,
-                generation = generation,
-                signal = ZombieSessionSignal(
-                    reason = "No live stereo frame arrived within 3.5 seconds of WebSocket open.",
-                    sourceHealthText = "No live frames",
-                ),
+            val startupProgress = resolveHealthyStartupProgress(generation)
+            if (startupProgress != null) {
+                logHealthyStartupFirstFrameGrace(
+                    generation = generation,
+                    startupProgress = startupProgress,
+                )
+                delay(HEALTHY_STARTUP_FIRST_FRAME_GRACE_MS)
+                if (isStale(generation) || hasFirstBinaryProgress(generation) || _snapshot.value.hasLiveFrame) {
+                    logStartupWatchdogState(
+                        generation = generation,
+                        event = "first_frame_watchdog_disarmed",
+                        details = "reason=${resolveStartupProgressReason(generation, _snapshot.value.hasLiveFrame)}",
+                    )
+                    return@launch
+                }
+                Log.w(
+                    TAG,
+                    "Zombie watchdog warning only: No live stereo frame arrived within 4.0 seconds of WebSocket open after healthy startup grace.",
+                )
+                return@launch
+            }
+            Log.w(
+                TAG,
+                "Zombie watchdog warning only: No live stereo frame arrived within 3.5 seconds of WebSocket open.",
             )
         }
     }
 
-    private fun shouldGrantHealthyStartupFirstFrameGrace(generation: Long): Boolean {
+    private fun resolveHealthyStartupProgress(generation: Long): HealthyStartupProgress? {
         val traceSession = synchronized(webSocketTraceSessionsLock) {
             webSocketTraceSessions[generation]
-        } ?: return false
-        return shouldGrantHealthyStartupFirstFrameGrace(
+        } ?: return null
+        return resolveHealthyStartupProgress(
             transportState = traceSession.firstTransportState,
             sourceState = traceSession.firstSourceState,
+            transportStatusText = traceSession.firstTransportStatusText,
+            sourceStatusText = traceSession.firstSourceStatusText,
         )
     }
 
-    private fun logHealthyStartupFirstFrameGrace(generation: Long) {
+    private fun logHealthyStartupFirstFrameGrace(
+        generation: Long,
+        startupProgress: HealthyStartupProgress,
+    ) {
         val traceSession = synchronized(webSocketTraceSessionsLock) {
             webSocketTraceSessions[generation]
         }
@@ -1834,7 +2064,10 @@ class JetsonStreamRepository(
             event = "first_frame_timeout_grace",
             atElapsedNanos = SystemClock.elapsedRealtimeNanos(),
             details = "transportState=${traceSession?.firstTransportState.toTraceValue()} " +
+                "transportStatus=${traceSession?.firstTransportStatusText.toTraceValue()} " +
                 "sourceState=${traceSession?.firstSourceState.toTraceValue()} " +
+                "sourceStatus=${traceSession?.firstSourceStatusText.toTraceValue()} " +
+                "progress=${startupProgress.reason} " +
                 "graceMs=$HEALTHY_STARTUP_FIRST_FRAME_GRACE_MS",
         )
     }
@@ -1855,17 +2088,21 @@ class JetsonStreamRepository(
         messageType: String,
         payload: JSONObject,
     ) {
-        if (_snapshot.value.hasLiveFrame) {
+        if (_snapshot.value.hasLiveFrame || hasFirstBinaryProgress(generation)) {
+            logStartupWatchdogState(
+                generation = generation,
+                event = "zombie_recovery_suppressed",
+                details = "messageType=$messageType reason=${resolveStartupProgressReason(generation, _snapshot.value.hasLiveFrame)}",
+            )
             return
         }
         val signal = detectZombieSessionSignal(
             messageType = messageType,
             payload = payload,
         ) ?: return
-        recoverZombieSession(
-            endpoint = endpoint,
-            generation = generation,
-            signal = signal,
+        Log.w(
+            TAG,
+            "Zombie recovery warning only: reason=${signal.reason} messageType=$messageType generation=$generation",
         )
     }
 
@@ -1874,44 +2111,49 @@ class JetsonStreamRepository(
         generation: Long,
         signal: ZombieSessionSignal,
     ) {
-        if (isStale(generation) || _snapshot.value.hasLiveFrame) {
+        if (isStale(generation) || _snapshot.value.hasLiveFrame || hasFirstBinaryProgress(generation)) {
+            logStartupWatchdogState(
+                generation = generation,
+                event = "zombie_recovery_disarmed",
+                details = "reason=${resolveStartupProgressReason(generation, _snapshot.value.hasLiveFrame)}",
+            )
             return
         }
-        cancelFirstFrameActivationWatchdog()
-        cancelPendingZombieSessionReconnect()
+        Log.w(TAG, "Zombie session warning only: ${signal.reason}")
+    }
 
-        val currentSnapshot = _snapshot.value
-        Log.w(TAG, "Zombie session detected: ${signal.reason}")
+    private fun hasFirstBinaryProgress(generation: Long): Boolean {
+        val traceSession = synchronized(webSocketTraceSessionsLock) {
+            webSocketTraceSessions[generation]
+        } ?: return false
+        return traceSession.firstBinaryReceiptAtElapsedNanos != null
+    }
 
-        noteAppInitiatedSocketCancel(
-            generation = generation,
-            reason = "recover_zombie:${signal.reason}",
-        )
-        connectionGeneration += 1L
-        val reconnectGeneration = connectionGeneration
-        closeActiveSocket()
-        resetFrameState(reason = "recover_zombie_session")
-
-        _snapshot.value = currentSnapshot.copy(
-            endpoint = endpoint,
-            connected = false,
-            lifecycle = JetsonLifecycle.Connecting,
-            lifecycleText = "Retry scheduled",
-            statusText = "${signal.reason} Retrying live stream request...",
-            sourceHealthText = signal.sourceHealthText,
-            hasLiveFrame = false,
-            lastError = signal.reason,
-        )
-
-        pendingZombieSessionReconnectJob = scope.launch {
-            delay(ZOMBIE_SESSION_RECONNECT_DELAY_MS)
-            if (reconnectGeneration != connectionGeneration) {
-                return@launch
-            }
-            pendingZombieSessionReconnectJob = null
-            Log.i(TAG, "Retrying live stream request for ${endpoint.toWebSocketUrl()}")
-            connect(endpoint)
+    private fun resolveStartupProgressReason(
+        generation: Long,
+        hasLiveFrame: Boolean,
+    ): String {
+        if (hasLiveFrame) {
+            return "live_frame_available"
         }
+        if (hasFirstBinaryProgress(generation)) {
+            return "first_binary_received"
+        }
+        val startupProgress = resolveHealthyStartupProgress(generation)
+        return startupProgress?.reason ?: "no_startup_progress"
+    }
+
+    private fun logStartupWatchdogState(
+        generation: Long,
+        event: String,
+        details: String,
+    ) {
+        logWebSocketTraceEvent(
+            generation = generation,
+            event = event,
+            atElapsedNanos = SystemClock.elapsedRealtimeNanos(),
+            details = details,
+        )
     }
 
     private fun clearBufferedBinaryFrames() {
@@ -2541,18 +2783,43 @@ internal data class ZombieSessionSignal(
     val sourceHealthText: String,
 )
 
-internal fun shouldGrantHealthyStartupFirstFrameGrace(
+internal data class HealthyStartupProgress(
+    val reason: String,
+)
+
+internal fun resolveHealthyStartupProgress(
     transportState: String?,
     sourceState: String?,
-): Boolean {
-    return transportState.equals("running", ignoreCase = true) &&
-        sourceState.equals("running", ignoreCase = true)
+    transportStatusText: String? = null,
+    sourceStatusText: String? = null,
+): HealthyStartupProgress? {
+    val normalizedTransportRunning = transportState.equals("running", ignoreCase = true)
+    val normalizedSourceRunning = sourceState.equals("running", ignoreCase = true)
+    val transportIndicatesStartup = transportStatusText.indicatesStartupProgress()
+    val sourceIndicatesStartup = sourceStatusText.indicatesStartupProgress()
+    return when {
+        normalizedTransportRunning && normalizedSourceRunning -> HealthyStartupProgress(
+            reason = "transport_running_source_running",
+        )
+        normalizedTransportRunning && sourceIndicatesStartup -> HealthyStartupProgress(
+            reason = "transport_running_source_starting",
+        )
+        transportIndicatesStartup && sourceIndicatesStartup -> HealthyStartupProgress(
+            reason = "startup_status_progressing",
+        )
+        else -> null
+    }
 }
 
 internal fun detectZombieSessionSignal(
     messageType: String,
     payload: JSONObject,
 ): ZombieSessionSignal? {
+    val degradedPreview = detectDegradedPreviewTelemetry(
+        cameraTelemetry = payload.optJSONObject("cameraTelemetry"),
+        statusText = payload.optStringOrNull("statusText"),
+        lastError = payload.optStringOrNull("lastError"),
+    )
     return detectZombieSessionSignal(
         messageType = messageType,
         stereoFormatNote = payload.optStringOrNull("stereoFormatNote"),
@@ -2562,6 +2829,8 @@ internal fun detectZombieSessionSignal(
         sourceStatusText = payload.optStringOrNull("statusText"),
         sourceLastError = payload.optStringOrNull("lastError"),
         captureHealthState = payload.optJSONObject("cameraTelemetry")?.optStringOrNull("captureHealthState"),
+        previewStereoHealthy = degradedPreview.previewStereoHealthy,
+        monocularFallbackActive = degradedPreview.monocularFallbackActive,
         errorCode = payload.optStringOrNull("code"),
         errorMessage = payload.optStringOrNull("message"),
     )
@@ -2576,6 +2845,8 @@ internal fun detectZombieSessionSignal(
     sourceStatusText: String? = null,
     sourceLastError: String? = null,
     captureHealthState: String? = null,
+    previewStereoHealthy: Boolean? = null,
+    monocularFallbackActive: Boolean = false,
     errorCode: String? = null,
     errorMessage: String? = null,
 ): ZombieSessionSignal? {
@@ -2590,6 +2861,8 @@ internal fun detectZombieSessionSignal(
             statusText = sourceStatusText,
             lastError = sourceLastError,
             captureHealthState = captureHealthState,
+            previewStereoHealthy = previewStereoHealthy,
+            monocularFallbackActive = monocularFallbackActive,
         )
         "error" -> detectErrorZombieSignal(
             code = errorCode,
@@ -2611,6 +2884,7 @@ private fun detectTransportZombieSignal(
     lastError: String?,
 ): ZombieSessionSignal? {
     return when {
+        statusText.indicatesMonocularFallback() || lastError.indicatesMonocularFallback() -> null
         statusText.indicatesControlPlaneOnly() || lastError.indicatesControlPlaneOnly() -> ZombieSessionSignal(
             reason = "Transport reported a control-plane-only session without live stereo frames.",
             sourceHealthText = "Control-plane only",
@@ -2628,8 +2902,16 @@ private fun detectSourceZombieSignal(
     statusText: String?,
     lastError: String?,
     captureHealthState: String?,
+    previewStereoHealthy: Boolean?,
+    monocularFallbackActive: Boolean,
 ): ZombieSessionSignal? {
     return when {
+        monocularFallbackActive ||
+            statusText.indicatesMonocularFallback() ||
+            lastError.indicatesMonocularFallback() -> null
+        previewStereoHealthy == false &&
+            !sourceState.equals("error", ignoreCase = true) &&
+            !captureHealthState.equals("terminal_failure", ignoreCase = true) -> null
         statusText.indicatesExplicitPreviewDenied() ||
             lastError.indicatesExplicitPreviewDenied() -> ZombieSessionSignal(
                 reason = "Visible preview was denied, so live stereo frames cannot start.",
@@ -2654,6 +2936,7 @@ private fun detectErrorZombieSignal(
     message: String?,
 ): ZombieSessionSignal? {
     return when {
+        message.indicatesMonocularFallback() -> null
         code.equals("source_provider_error", ignoreCase = true) ||
             message.indicatesPreviewPublisherFailure() -> ZombieSessionSignal(
                 reason = "The sender source provider failed before the first live stereo frame arrived.",
@@ -2674,6 +2957,17 @@ private fun detectErrorZombieSignal(
 private fun JSONObject.optStringOrNull(name: String): String? {
     return optString(name)
         .takeIf(String::isNotBlank)
+}
+
+private fun JSONObject.optBooleanOrNull(name: String): Boolean? {
+    if (!has(name) || isNull(name)) {
+        return null
+    }
+    return when (val rawValue = opt(name)) {
+        is Boolean -> rawValue
+        is String -> rawValue.toBooleanStrictOrNull()
+        else -> null
+    }
 }
 
 private fun JetsonControlPatch.toStatePatch(): JetsonControlState {
@@ -2700,6 +2994,179 @@ private fun String?.indicatesControlPlaneOnly(): Boolean {
         text.contains("control-plane only", ignoreCase = true) ||
         text.contains("control-plane-only", ignoreCase = true) ||
         text.contains("control-plane bridge", ignoreCase = true)
+}
+
+private fun String?.indicatesStartupProgress(): Boolean {
+    val text = this ?: return false
+    return text.contains("starting jetson preview publisher", ignoreCase = true) ||
+        text.contains("starting camera provider", ignoreCase = true) ||
+        text.contains("preview publisher", ignoreCase = true) ||
+        text.contains("camera provider", ignoreCase = true) ||
+        text.contains("awaiting first frame", ignoreCase = true)
+}
+
+private data class DegradedPreviewTelemetry(
+    val previewStereoHealthy: Boolean? = null,
+    val monocularFallbackActive: Boolean = false,
+    val monocularFallbackReason: String? = null,
+    val previewSourceEye: String? = null,
+    val previewMissingEye: String? = null,
+    val previewDuplicateSourceEye: String? = null,
+    val previewMonocularModeHint: String? = null,
+    val previewMonocularDisplayModeHint: String? = null,
+)
+
+private fun detectDegradedPreviewTelemetry(
+    cameraTelemetry: JSONObject?,
+    statusText: String?,
+    lastError: String?,
+): DegradedPreviewTelemetry {
+    val previewStereoHealthy = cameraTelemetry?.optBooleanOrNull("previewStereoHealthy")
+        ?: cameraTelemetry?.optBooleanOrNull("preview_stereo_healthy")
+    val previewSingleCameraFallbackActive =
+        cameraTelemetry?.optBooleanOrNull("previewSingleCameraFallbackActive") == true ||
+            cameraTelemetry?.optBooleanOrNull("preview_single_camera_fallback_active") == true
+    val previewSourceEye = cameraTelemetry?.optStringOrNull("previewSourceEye")
+        ?.normalizePreviewEyeToken()
+        ?: cameraTelemetry?.optStringOrNull("preview_source_eye")?.normalizePreviewEyeToken()
+    val previewMissingEye = cameraTelemetry?.optStringOrNull("previewMissingEye")
+        ?.normalizePreviewEyeToken()
+        ?: cameraTelemetry?.optStringOrNull("preview_missing_eye")?.normalizePreviewEyeToken()
+    val previewDuplicateSourceEye = cameraTelemetry?.optStringOrNull("previewDuplicateSourceEye")
+        ?.normalizePreviewEyeToken()
+        ?: cameraTelemetry?.optStringOrNull("preview_duplicate_source_eye")?.normalizePreviewEyeToken()
+    val previewMonocularModeHint = cameraTelemetry?.optStringOrNull("previewMonocularModeHint")
+        ?: cameraTelemetry?.optStringOrNull("preview_monocular_mode_hint")
+    val previewMonocularDisplayModeHint = cameraTelemetry?.optStringOrNull("previewMonocularDisplayModeHint")
+        ?: cameraTelemetry?.optStringOrNull("preview_monocular_display_mode_hint")
+    val explicitMonocularFallbackActive =
+        previewSingleCameraFallbackActive ||
+            cameraTelemetry?.optBooleanOrNull("singleCameraFallbackActive") == true ||
+            cameraTelemetry?.optBooleanOrNull("single_camera_fallback_active") == true ||
+            cameraTelemetry?.optBooleanOrNull("monocularFallbackActive") == true ||
+            cameraTelemetry?.optBooleanOrNull("monocular_fallback_active") == true ||
+            cameraTelemetry?.optBooleanOrNull("mirroredToStereoOutputs") == true ||
+            cameraTelemetry?.optBooleanOrNull("mirrored_to_stereo_outputs") == true
+    val previewTelemetryIndicatesFallback = previewSingleCameraFallbackActive ||
+        previewMonocularModeHint != null ||
+        previewMonocularDisplayModeHint != null ||
+        (
+            previewStereoHealthy == false &&
+                (
+                    previewSourceEye != null ||
+                        previewMissingEye != null ||
+                        previewDuplicateSourceEye != null
+                    )
+            )
+    val genericFallbackReason = cameraTelemetry?.optStringOrNull("fallbackReason")
+        ?: cameraTelemetry?.optStringOrNull("fallback_reason")
+    val explicitMonocularFallbackReason = cameraTelemetry?.optStringOrNull("singleCameraFallbackReason")
+        ?: cameraTelemetry?.optStringOrNull("single_camera_fallback_reason")
+        ?: cameraTelemetry?.optStringOrNull("monocularFallbackReason")
+        ?: cameraTelemetry?.optStringOrNull("monocular_fallback_reason")
+        ?: buildPreviewMonocularFallbackReason(
+            sourceEye = previewSourceEye,
+            missingEye = previewMissingEye,
+            duplicateSourceEye = previewDuplicateSourceEye,
+        )
+        ?: genericFallbackReason?.takeIf { it.indicatesMonocularFallback() }
+    val monocularFallbackReason = explicitMonocularFallbackReason
+        ?: statusText?.takeIf { it.indicatesMonocularFallback() }
+        ?: lastError?.takeIf { it.indicatesMonocularFallback() }
+    val monocularFallbackActive = explicitMonocularFallbackActive ||
+        previewTelemetryIndicatesFallback ||
+        monocularFallbackReason != null ||
+        (
+            previewStereoHealthy == false &&
+                cameraTelemetry?.optBooleanOrNull("fallbackActive") == true
+            )
+    return DegradedPreviewTelemetry(
+        previewStereoHealthy = previewStereoHealthy,
+        monocularFallbackActive = monocularFallbackActive,
+        monocularFallbackReason = monocularFallbackReason,
+        previewSourceEye = previewSourceEye,
+        previewMissingEye = previewMissingEye,
+        previewDuplicateSourceEye = previewDuplicateSourceEye,
+        previewMonocularModeHint = previewMonocularModeHint,
+        previewMonocularDisplayModeHint = previewMonocularDisplayModeHint,
+    )
+}
+
+private fun buildPreviewMonocularFallbackReason(
+    sourceEye: String?,
+    missingEye: String?,
+    duplicateSourceEye: String?,
+): String? {
+    val normalizedSourceEye = sourceEye?.normalizePreviewEyeToken() ?: return null
+    val normalizedDuplicateSourceEye = duplicateSourceEye?.normalizePreviewEyeToken() ?: normalizedSourceEye
+    val normalizedMissingEye = missingEye?.normalizePreviewEyeToken()
+    val sourceLabel = humanizePreviewEyeToken(normalizedSourceEye)
+    val duplicateLabel = humanizePreviewEyeToken(normalizedDuplicateSourceEye)
+    return if (normalizedMissingEye != null) {
+        "$sourceLabel eye is live; ${humanizePreviewEyeToken(normalizedMissingEye)} eye is duplicated from $duplicateLabel."
+    } else {
+        "$sourceLabel eye is live; helper eye is duplicated from $duplicateLabel."
+    }
+}
+
+private fun String.normalizePreviewEyeToken(): String {
+    return trim()
+        .lowercase()
+        .replace("_eye", "")
+        .replace("eye_", "")
+        .replace("eye", "")
+        .trim('_', '-', ' ')
+}
+
+private fun humanizePreviewEyeToken(value: String): String {
+    return when (value.normalizePreviewEyeToken()) {
+        "left" -> "Left"
+        "right" -> "Right"
+        else -> value.replaceFirstChar { first ->
+            if (first.isLowerCase()) {
+                first.titlecase()
+            } else {
+                first.toString()
+            }
+        }
+    }
+}
+
+private fun buildMonocularFallbackStatusText(reason: String?): String {
+    val normalizedReason = reason
+        ?.trim()
+        ?.takeIf(String::isNotBlank)
+    return when {
+        normalizedReason == null -> "Monocular fallback active. Live view is mirrored to both eyes."
+        normalizedReason.indicatesMonocularFallback() -> normalizedReason
+        else -> "Monocular fallback active. $normalizedReason"
+    }
+}
+
+private fun String?.indicatesMonocularFallback(): Boolean {
+    val text = this ?: return false
+    return text.contains("monocular fallback", ignoreCase = true) ||
+        text.contains("single-camera fallback", ignoreCase = true) ||
+        text.contains("single camera fallback", ignoreCase = true) ||
+        text.contains("single-eye measurement mode", ignoreCase = true) ||
+        text.contains("single eye measurement mode", ignoreCase = true) ||
+        text.contains("mirrored_to_stereo_outputs=true", ignoreCase = true) ||
+        text.contains("mirrored to stereo outputs", ignoreCase = true) ||
+        (
+            text.contains("mirrored", ignoreCase = true) &&
+                text.contains("stereo", ignoreCase = true)
+            ) ||
+        (
+            text.contains("mirror", ignoreCase = true) &&
+                text.contains("both eye", ignoreCase = true)
+            )
+}
+
+private fun String.indicatesStereoDegraded(): Boolean {
+    return this.indicatesMonocularFallback() ||
+        this.contains("stereo degraded", ignoreCase = true) ||
+        this.contains("preview stereo unhealthy", ignoreCase = true) ||
+        this.contains("previewStereoHealthy=false", ignoreCase = true)
 }
 
 private fun String?.indicatesExplicitPreviewDenied(): Boolean {

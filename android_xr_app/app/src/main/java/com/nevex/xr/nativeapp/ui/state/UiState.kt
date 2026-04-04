@@ -42,12 +42,57 @@ data class DisplaySettingsUiState(
     val reticleEnabled: Boolean = true,
     val gridEnabled: Boolean = false,
     val boundingBoxesEnabled: Boolean = false,
+    val monocularDisplayMode: MonocularDisplayMode = MonocularDisplayMode.Mirror,
+    val forceMonocularForTesting: Boolean = false,
     val thermalMode: ThermalOverlayMode = ThermalOverlayMode.Off,
     val thermalVisualMode: ThermalVisualMode = ThermalVisualMode.WhiteHot,
     val thermalOnlyModeEnabled: Boolean = false,
     val thermalPreviewModeEnabled: Boolean = false,
     val thermalPreviewOpacityPreset: ThermalPreviewOpacityPreset = ThermalPreviewOpacityPreset.P25,
 )
+
+enum class MonocularDisplayMode(
+    val label: String,
+    val detailText: String,
+) {
+    Mirror(
+        label = "Mirror",
+        detailText = "Use the true source-eye camera frame in both eyes with no synthetic warp.",
+    ),
+    SyntheticStereoLow(
+        label = "Synthetic Stereo Low",
+        detailText = "Barely perceptible comfort-first cue. Start here if synthetic feels strong.",
+    ),
+    SyntheticStereoMedium(
+        label = "Synthetic Stereo Medium",
+        detailText = "Balanced default. Adds a useful cue while keeping the image calm.",
+    ),
+    SyntheticStereoHigh(
+        label = "Synthetic Stereo High",
+        detailText = "Strongest comfort-safe cue. Use only if Medium still feels too flat.",
+    );
+
+    val isSynthetic: Boolean
+        get() = this != Mirror
+
+    fun next(): MonocularDisplayMode {
+        return when (this) {
+            Mirror -> SyntheticStereoLow
+            SyntheticStereoLow -> SyntheticStereoMedium
+            SyntheticStereoMedium -> SyntheticStereoHigh
+            SyntheticStereoHigh -> Mirror
+        }
+    }
+
+    fun previous(): MonocularDisplayMode {
+        return when (this) {
+            Mirror -> SyntheticStereoHigh
+            SyntheticStereoLow -> Mirror
+            SyntheticStereoMedium -> SyntheticStereoLow
+            SyntheticStereoHigh -> SyntheticStereoMedium
+        }
+    }
+}
 
 enum class ViewingMode(
     val label: String,
@@ -459,13 +504,15 @@ object MenuSelectionIndex {
         const val Reticle = 0
         const val Grid = 1
         const val BoundingBoxes = 2
-        const val ThermalOverlay = 3
-        const val ThermalPresentation = 4
-        const val ThermalPreview = 5
-        const val ThermalPreviewOpacity = 6
-        const val ThermalAlignment = 7
-        const val ReturnSettings = 8
-        const val Count = 9
+        const val MonocularDisplayMode = 3
+        const val ForceMonocularTesting = 4
+        const val ThermalOverlay = 5
+        const val ThermalPresentation = 6
+        const val ThermalPreview = 7
+        const val ThermalPreviewOpacity = 8
+        const val ThermalAlignment = 9
+        const val ReturnSettings = 10
+        const val Count = 11
     }
 
     object ThermalPresentation {

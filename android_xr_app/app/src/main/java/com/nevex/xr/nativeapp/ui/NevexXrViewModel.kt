@@ -25,6 +25,7 @@ import com.nevex.xr.nativeapp.stream.JetsonControlMode
 import com.nevex.xr.nativeapp.stream.JetsonEndpoint
 import com.nevex.xr.nativeapp.stream.JetsonLifecycle
 import com.nevex.xr.nativeapp.stream.JetsonStreamRepository
+import com.nevex.xr.nativeapp.stream.JetsonStreamSnapshot
 import com.nevex.xr.nativeapp.stream.StereoEyeFramePresentedEvent
 import com.nevex.xr.nativeapp.stream.StereoEyePresenterReceiveEvent
 import com.nevex.xr.nativeapp.stream.StereoFrameLayoutHint
@@ -46,6 +47,7 @@ import com.nevex.xr.nativeapp.ui.state.DetectionBox
 import com.nevex.xr.nativeapp.ui.state.HeadsetControlMode
 import com.nevex.xr.nativeapp.ui.state.HeadsetControlUiState
 import com.nevex.xr.nativeapp.ui.state.MenuSelectionIndex
+import com.nevex.xr.nativeapp.ui.state.MonocularDisplayMode
 import com.nevex.xr.nativeapp.ui.state.MissionProfile
 import com.nevex.xr.nativeapp.ui.state.NevexMenuScreen
 import com.nevex.xr.nativeapp.ui.state.NevexMenuUiState
@@ -116,6 +118,7 @@ data class NevexXrUiState(
     val lifecycle: JetsonLifecycle,
     val lifecycleText: String,
     val statusText: String,
+    val streamStatusText: String,
     val senderName: String?,
     val connected: Boolean,
     val hasLiveFrame: Boolean,
@@ -126,9 +129,28 @@ data class NevexXrUiState(
     val errorMessage: String?,
     val canDisconnect: Boolean,
     val isHealthy: Boolean,
+    val monocularFallbackActive: Boolean,
+    val monocularSourceEye: String?,
+    val monocularDisplayMode: MonocularDisplayMode,
+    val monocularForceEnabled: Boolean,
+    val monocularPresentationActive: Boolean,
+    val monocularStatusText: String?,
     val performanceInstrumentationEnabled: Boolean,
     val presenterExperimentMode: PresenterExperimentMode,
     val presenterExperimentModeText: String,
+)
+
+private data class MonocularPresentationDescriptor(
+    val active: Boolean,
+    val statusText: String? = null,
+)
+
+private data class UiStateInputs(
+    val snapshot: JetsonStreamSnapshot,
+    val host: String,
+    val diagnosticsVisible: Boolean,
+    val performanceInstrumentationEnabled: Boolean,
+    val presenterExperimentMode: PresenterExperimentMode,
 )
 
 data class NevexFrameUiState(
@@ -274,24 +296,46 @@ class NevexXrViewModel : ViewModel() {
         performanceInstrumentationEnabled,
         presenterExperimentMode,
     ) { snapshot, host, isDiagnosticsVisible, isPerformanceInstrumentationEnabled, currentPresenterExperimentMode ->
+        UiStateInputs(
+            snapshot = snapshot,
+            host = host,
+            diagnosticsVisible = isDiagnosticsVisible,
+            performanceInstrumentationEnabled = isPerformanceInstrumentationEnabled,
+            presenterExperimentMode = currentPresenterExperimentMode,
+        )
+    }.combine(menuState) { inputs, currentMenuState ->
+        val snapshot = inputs.snapshot
+        val host = inputs.host
+        val currentPresenterExperimentMode = inputs.presenterExperimentMode
         val endpoint = snapshot.endpoint.copy(host = host.trim().ifEmpty { defaultEndpoint.host })
+        val monocularPresentation = resolveMonocularPresentationDescriptor(
+            snapshot = snapshot,
+            displaySettings = currentMenuState.displaySettings,
+        )
         NevexXrUiState(
             endpointHost = host,
             endpointUrl = endpoint.toWebSocketUrl(),
             lifecycle = snapshot.lifecycle,
             lifecycleText = snapshot.lifecycleText,
-            statusText = snapshot.statusText,
+            statusText = monocularPresentation.statusText ?: snapshot.statusText,
+            streamStatusText = snapshot.statusText,
             senderName = snapshot.senderName,
             connected = snapshot.connected,
             hasLiveFrame = snapshot.hasLiveFrame,
             sourceHealthText = snapshot.sourceHealthText,
             lastMessageTypeText = snapshot.lastMessageType ?: "--",
             lastMessageSizeText = snapshot.lastMessageSizeBytes?.let(::formatByteCount) ?: "--",
-            diagnosticsVisible = isDiagnosticsVisible || snapshot.lastError != null,
+            diagnosticsVisible = inputs.diagnosticsVisible || snapshot.lastError != null,
             errorMessage = snapshot.lastError,
             canDisconnect = snapshot.connected || snapshot.lifecycle == JetsonLifecycle.Connecting,
-            isHealthy = snapshot.isHealthy,
-            performanceInstrumentationEnabled = isPerformanceInstrumentationEnabled,
+            isHealthy = snapshot.isHealthy && !monocularPresentation.active,
+            monocularFallbackActive = snapshot.monocularFallbackActive,
+            monocularSourceEye = snapshot.previewSourceEye,
+            monocularDisplayMode = currentMenuState.displaySettings.monocularDisplayMode,
+            monocularForceEnabled = currentMenuState.displaySettings.forceMonocularForTesting,
+            monocularPresentationActive = monocularPresentation.active,
+            monocularStatusText = monocularPresentation.statusText,
+            performanceInstrumentationEnabled = inputs.performanceInstrumentationEnabled,
             presenterExperimentMode = currentPresenterExperimentMode,
             presenterExperimentModeText = currentPresenterExperimentMode.diagnosticsLabel,
         )
@@ -304,6 +348,7 @@ class NevexXrViewModel : ViewModel() {
             lifecycle = JetsonLifecycle.Idle,
             lifecycleText = "Ready to connect",
             statusText = "Enter the Jetson host to begin.",
+            streamStatusText = "Enter the Jetson host to begin.",
             senderName = null,
             connected = false,
             hasLiveFrame = false,
@@ -314,6 +359,12 @@ class NevexXrViewModel : ViewModel() {
             errorMessage = null,
             canDisconnect = false,
             isHealthy = false,
+            monocularFallbackActive = false,
+            monocularSourceEye = null,
+            monocularDisplayMode = MonocularDisplayMode.Mirror,
+            monocularForceEnabled = false,
+            monocularPresentationActive = false,
+            monocularStatusText = null,
             performanceInstrumentationEnabled = DEFAULT_PERFORMANCE_INSTRUMENTATION_ENABLED,
             presenterExperimentMode = PresenterExperimentMode.NormalBitmap,
             presenterExperimentModeText = PresenterExperimentMode.NormalBitmap.diagnosticsLabel,
@@ -1140,6 +1191,8 @@ class NevexXrViewModel : ViewModel() {
                     reticleEnabled = defaults.reticleEnabled,
                     gridEnabled = defaults.gridEnabled,
                     boundingBoxesEnabled = defaults.boundingBoxesEnabled,
+                    monocularDisplayMode = MonocularDisplayMode.Mirror,
+                    forceMonocularForTesting = false,
                     thermalMode = ThermalOverlayMode.Off,
                     thermalVisualMode = defaults.thermalVisualMode,
                     thermalOnlyModeEnabled = false,
@@ -1244,6 +1297,14 @@ class NevexXrViewModel : ViewModel() {
 
                     MenuSelectionIndex.Display.BoundingBoxes -> {
                         setBoundingBoxesEnabled(delta > 0)
+                    }
+
+                    MenuSelectionIndex.Display.MonocularDisplayMode -> {
+                        cycleMonocularDisplayMode(forward = delta > 0)
+                    }
+
+                    MenuSelectionIndex.Display.ForceMonocularTesting -> {
+                        setForceMonocularForTestingEnabled(delta > 0)
                     }
 
                     MenuSelectionIndex.Display.ThermalOverlay -> {
@@ -1380,6 +1441,16 @@ class NevexXrViewModel : ViewModel() {
 
                     MenuSelectionIndex.Display.BoundingBoxes -> {
                         setBoundingBoxesEnabled(!currentState.displaySettings.boundingBoxesEnabled)
+                    }
+
+                    MenuSelectionIndex.Display.MonocularDisplayMode -> {
+                        cycleMonocularDisplayMode()
+                    }
+
+                    MenuSelectionIndex.Display.ForceMonocularTesting -> {
+                        setForceMonocularForTestingEnabled(
+                            !currentState.displaySettings.forceMonocularForTesting,
+                        )
                     }
 
                     MenuSelectionIndex.Display.ThermalOverlay -> {
@@ -1739,6 +1810,50 @@ class NevexXrViewModel : ViewModel() {
         }
     }
 
+    fun setMonocularDisplayMode(mode: MonocularDisplayMode) {
+        if (menuState.value.displaySettings.monocularDisplayMode == mode) {
+            return
+        }
+        soundManager.playClick()
+        menuState.update { currentState ->
+            currentState.copy(
+                displaySettings = currentState.displaySettings.copy(
+                    monocularDisplayMode = mode,
+                ),
+            )
+        }
+        Log.i("NevexXrUi", "Monocular display mode set to ${mode.label}")
+    }
+
+    fun cycleMonocularDisplayMode(forward: Boolean = true) {
+        val currentMode = menuState.value.displaySettings.monocularDisplayMode
+        setMonocularDisplayMode(
+            if (forward) {
+                currentMode.next()
+            } else {
+                currentMode.previous()
+            },
+        )
+    }
+
+    fun setForceMonocularForTestingEnabled(enabled: Boolean) {
+        if (menuState.value.displaySettings.forceMonocularForTesting == enabled) {
+            return
+        }
+        soundManager.playToggle(enabled)
+        menuState.update { currentState ->
+            currentState.copy(
+                displaySettings = currentState.displaySettings.copy(
+                    forceMonocularForTesting = enabled,
+                ),
+            )
+        }
+        Log.i(
+            "NevexXrUi",
+            "Monocular testing override ${if (enabled) "enabled" else "disabled"}",
+        )
+    }
+
     fun setPrimaryViewingMode(mode: ViewingMode) {
         clearPendingHeadsetModeActivation(reason = "set_primary_viewing_mode")
         headsetEdgeDetectEnabled.value = false
@@ -2094,6 +2209,34 @@ class NevexXrViewModel : ViewModel() {
             NevexMenuScreen.ThermalAutoCalibration -> MenuSelectionIndex.AutoCalibration.Count
             NevexMenuScreen.SystemStatus -> MenuSelectionIndex.Status.Count
         }
+    }
+
+    private fun resolveMonocularPresentationDescriptor(
+        snapshot: JetsonStreamSnapshot,
+        displaySettings: DisplaySettingsUiState,
+    ): MonocularPresentationDescriptor {
+        val active = snapshot.monocularFallbackActive || displaySettings.forceMonocularForTesting
+        if (!active) {
+            return MonocularPresentationDescriptor(active = false)
+        }
+        val statusText = when {
+            snapshot.monocularFallbackActive && displaySettings.monocularDisplayMode == MonocularDisplayMode.Mirror -> {
+                "Monocular mirror mode active from the true ${snapshot.previewSourceEye ?: "right"}-eye source."
+            }
+            snapshot.monocularFallbackActive -> {
+                "${displaySettings.monocularDisplayMode.label} active from the true ${snapshot.previewSourceEye ?: "right"}-eye source."
+            }
+            displaySettings.monocularDisplayMode == MonocularDisplayMode.Mirror -> {
+                "Manual test override: monocular mirror mode active."
+            }
+            else -> {
+                "Manual test override: ${displaySettings.monocularDisplayMode.label.lowercase(Locale.US)} active."
+            }
+        }
+        return MonocularPresentationDescriptor(
+            active = true,
+            statusText = statusText,
+        )
     }
 
     private fun showCaptureFeedback(
